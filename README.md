@@ -1,6 +1,6 @@
 # SiteSafe AI
 
-Real-time Personal Protective Equipment (PPE) compliance monitoring system for industrial and construction sites. The backend runs a fine-tuned 11-class YOLOv11n detector over a multithreaded OpenCV webcam pipeline, evaluates per-worker `NO_HELMET` and `NO_VEST` compliance via anatomical Region-of-Interest (ROI) spatial matching (`BCR >= 0.30` or expanded centroid inclusion), enforces a 10-second per-violation cooldown with automated JPEG evidence capture, and streams annotated frames and alert payloads over WebSockets (`ws://localhost:8765`) to a Next.js / Electron monitoring dashboard.
+Autonomous computer vision and edge safety monitoring platform for industrial and construction environments. SiteSafe AI runs on a local Windows 11 edge workstation (NVIDIA GeForce RTX 3050 Laptop GPU with automatic CPU fallback), combining a fine-tuned 11-class YOLOv11n PPE detector (`best.pt`), an interactive polygon Red Zone ROI engine, a secondary COCO heavy-machinery proximity detector (`yolo11n.pt`), a WAL-mode SQLite violation audit database (`sitesafe_audit.db`), and a 3-view Next.js / Electron safety command center over low-latency WebSockets (`ws://localhost:8765`).
 
 ## Project Team
 
@@ -13,19 +13,36 @@ Real-time Personal Protective Equipment (PPE) compliance monitoring system for i
 
 **Supervisors:** Prof. Fawaz Alsaade (Supervisor), Dr. Ahmed Affifi (Co-Supervisor)
 
+## Core Architecture & Features
+
+1. **Anatomical PPE Compliance (`NO_HELMET`, `NO_VEST`):**
+   - Partitions each detected `Person` bounding box into a Head ROI (top 40% + upward crown margin) and Torso ROI (20%-80% height), associating `helmet`, `no_helmet`, and `vest` detections via Box Containment Ratio (`BCR >= 0.30`) or expanded centroid inclusion.
+2. **Interactive Red Zone & Heavy-Machinery Proximity (`RED_ZONE_BREACH`):**
+   - Operators draw normalized polygon ROIs directly on the live dashboard video stage; `ws_server.py` tests every worker's bottom-center footpoint via `cv2.pointPolygonTest()`.
+   - Optional dual-pass COCO `yolo11n.pt` inference tracks heavy vehicles (`bus`/`truck`, classes `[5, 7]`) as industrial machinery proxies and triggers `RED_ZONE_BREACH` when a worker enters the configurable pixel clearance buffer (default `60 px`).
+3. **SQLite Incident Auditing & Cooldown Gating (`db.py`):**
+   - Enforces a configurable per-violation cooldown (default `10.0s`), automatically saves high-resolution `q=95` JPEG evidence snapshots to `screenshots/`, logs structured records into `sitesafe_audit.db`, supports acknowledgement workflows (`acknowledged = 1`), and exports timestamped CSV audit reports to `exports/`.
+4. **3-View Industrial Command Center (`dashboard/`):**
+   - **Live Monitor:** Real-time KPI strip (`Site Status`, `Active Workers`, `Compliance Rate`, `Violations Logged`, `Stream Health`), hot-swappable **Video Source Switcher** (`Webcam` vs. looping `Demo Video` `.mp4`), interactive Red Zone polygon editor, Web Audio violation alarm toggle, AVI recording with `REC MM:SS` timer, and clickable Recent Violation cards.
+   - **Violation Audit Log:** Queries `sitesafe_audit.db` with filter pills (`ALL`, `NO_HELMET`, `NO_VEST`, `RED_ZONE_BREACH`, `UNACKNOWLEDGED`), full-resolution evidence modal preview, one-click acknowledgement, and instant CSV download.
+   - **Detection Rules & Settings:** Live sliders and switches for confidence threshold (`0.15`-`0.85`), alert cooldown (`3s`-`60s`), helmet/vest rules, Red Zone toggle, and machinery proximity margin (`20`-`150 px`) applied immediately without restarting the server.
+
 ## Repository Layout
 
-- `ws_server.py` - Async WebSocket video server, multithreaded camera reader, YOLOv11n inference loop, anatomical PPE compliance engine, 10s alert cooldown, and AVI/JPEG evidence capture.
+- `ws_server.py` - Async WebSocket video server, multithreaded webcam/MP4 capture, PPE + Red Zone + Machinery inference loop, cooldown gating, and live command handlers.
+- `db.py` - Built-in `sqlite3` (WAL mode) persistence layer, filtered snapshot queries, acknowledgements, and CSV report exporter.
 - `detect_webcam.py` - Standalone OpenCV desktop viewer for local camera and model testing.
 - `train.py` - Fine-tuning script (`yolo11n.pt` on `construction-ppe.yaml`, 50 epochs, `640x640`).
-- `evaluate_milestone3.py` - Held-out test-split evaluation script generating per-class metrics, Core PPE mAP@50 analysis, and visual evidence under `report_evidence/`.
-- `runs/detect/train/` - Fine-tuned production checkpoint (`weights/best.pt`), training configuration (`args.yaml`), and epoch metrics (`results.csv`).
-- `report_evidence/` - Test-split confusion matrices, PR/F1 curves, sample annotated predictions, and structured metric summaries.
-- `dashboard/` - Next.js 16 + React 19 + TypeScript real-time monitoring UI with optional Electron desktop wrapper (`main.js`).
+- `evaluate_milestone3.py` - Held-out 141-image test-split accuracy evaluator (`report_evidence/`).
+- `benchmark_scalability.py` - Multi-stream (1, 2, and 4 streams) GPU vs. CPU throughput, P95 latency, and VRAM headroom benchmark suite.
+- `demo_videos/construction_site_demo.mp4` - Ready-to-run 720p construction demo reel for source-switcher testing.
+- `runs/detect/train/` - Fine-tuned checkpoint (`weights/best.pt`), training config (`args.yaml`), and epoch metrics (`results.csv`).
+- `report_evidence/` - Test-split accuracy curves, confusion matrices, scalability benchmark JSON (`m4_scalability_results.json`), and 300-DPI plots.
+- `dashboard/` - Next.js 16 + React 19 + TypeScript command center UI with Electron desktop wrapper (`main.js`).
 
 ## Prerequisites
 
-- Python 3.10+ (CUDA-capable NVIDIA GPU recommended; falls back to CPU automatically)
+- Python 3.10+ (NVIDIA CUDA GPU recommended; falls back to CPU automatically)
 - Node.js 20+ and npm
 
 ## Installation
@@ -52,59 +69,48 @@ cd ..
 
 ## Running the System
 
-The fine-tuned model checkpoint (`runs/detect/train/weights/best.pt`) is included in the repository and loaded automatically by default.
-
 ### Option A: WebSocket Backend + Next.js Web Dashboard
 
-1. Start the Python WebSocket inference server from the repository root:
+1. Start the Python WebSocket server from the repository root:
 
 ```powershell
 .\venv\Scripts\python.exe ws_server.py
 ```
 
-Optional CLI arguments:
-
-```powershell
-.\venv\Scripts\python.exe ws_server.py --port 8765 --camera 0 --model runs/detect/train/weights/best.pt
-```
-
-2. In a second terminal, start the Next.js development server:
+2. In a second terminal, start the Next.js dashboard:
 
 ```powershell
 cd dashboard
 npm run dev
 ```
 
-Open `http://localhost:3000` in a browser and click **Start Camera Feed** to begin streaming and violation monitoring.
+Open `http://localhost:3000` to access the command center. Use **Start Feed** for live webcam monitoring or switch to **Demo Video** (`demo_videos/construction_site_demo.mp4`) in the source bar.
 
 ### Option B: Standalone Electron Desktop Application
 
-`dashboard/main.js` builds the static Next.js export, spawns `ws_server.py` automatically using `..\venv\Scripts\python.exe`, and opens the desktop monitoring window:
+`dashboard/main.js` builds the static Next.js export, launches `ws_server.py` automatically, and opens the desktop command window:
 
 ```powershell
 cd dashboard
 npm run desktop
 ```
 
-### Option C: Local OpenCV Debug Window (No Browser)
+### Option C: Local OpenCV Debug Window
 
 ```powershell
 .\venv\Scripts\python.exe detect_webcam.py
 ```
 
-Press `S` to save an annotated snapshot to `screenshots/` or `Q` to quit.
+## Evaluation & Scalability Benchmarks
 
-## Training and Evaluation
+Run multi-stream GPU/CPU scalability benchmarks and regenerate the 300-DPI throughput and VRAM charts in `report_evidence/`:
 
-To reproduce test-split metrics and regenerate plots in `report_evidence/` (requires the Ultralytics `construction-ppe` dataset under `datasets/construction-ppe/`):
+```powershell
+.\venv\Scripts\python.exe benchmark_scalability.py
+```
+
+Reproduce held-out test-split mAP metrics (requires dataset under `datasets/construction-ppe/`):
 
 ```powershell
 .\venv\Scripts\python.exe evaluate_milestone3.py
 ```
-
-To retrain YOLOv11n from scratch:
-
-```powershell
-.\venv\Scripts\python.exe train.py
-```
-
