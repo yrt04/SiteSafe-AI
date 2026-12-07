@@ -1,235 +1,233 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
-
-interface Detection {
-  class: string;
-  confidence: number;
-  bbox: [number, number, number, number];
-}
-
-interface ViolationAlertPayload {
-  type?: 'violation_alert';
-  id: string;
-  violation_type: string;
-  severity: 'high' | 'medium' | 'low' | 'info';
-  message: string;
-  timestamp: string;
-  snapshot_path?: string;
-}
-
-interface FrameMessage {
-  type: 'frame';
-  camera_id: string;
-  data: string;
-  timestamp: string;
-  detections: Detection[];
-  violations?: ViolationAlertPayload[];
-  active_violation_count?: number;
-  fps: number;
-  detection_count: number;
-  total_detections: number;
-  is_recording: boolean;
-  uptime_seconds: number;
-}
-
-export interface StreamStats {
-  fps: number;
-  activeDetections: number;
-  totalDetections: number;
-  isRecording: boolean;
-  uptime: number;
-}
+import { useState, useEffect, useRef } from 'react';
+import { SourceType } from '../types';
 
 interface VideoFeedProps {
-  id: string;
   name: string;
-  location: string;
+  cameraId: string;
   resolution: string;
-  wsUrl?: string;
-  onExpand?: (id: string) => void;
-  onStatsUpdate?: (stats: StreamStats) => void;
-  onNewAlert?: (alert: {
-    id?: string;
-    message: string;
-    severity: 'high' | 'medium' | 'low' | 'info';
-    timestamp?: string;
-  }) => void;
+  connected: boolean;
+  isStreaming: boolean;
+  isRecording: boolean;
+  recordingSeconds: number;
+  liveFps: number;
+  activeWorkers: number;
+  machineryCount: number;
+  activeViolationCount: number;
+  frameSrc: string | null;
+  audioEnabled: boolean;
+  sourceType: SourceType;
+  sourcePath: string;
+  availableVideos: string[];
+  redZonePolygon: number[][];
+  enableRedZone: boolean;
+  onToggleFeed: () => void;
+  onSnapshot: () => void;
+  onToggleRecording: () => void;
+  onToggleAudio: () => void;
+  onSetSource: (sourceType: SourceType, path: string) => void;
+  onRefreshVideos: () => void;
+  onSetRedZone: (points: number[][]) => void;
 }
 
-type FeedStatus = 'live' | 'recording' | 'idle' | 'offline';
-
-const STATUS_LABELS: Record<FeedStatus, string> = {
-  live: 'LIVE',
-  recording: 'REC',
-  idle: 'IDLE',
-  offline: 'OFFLINE',
-};
-
-const RECONNECT_DELAY_MS = 3000;
-const MAX_SEEN_ALERT_IDS = 100;
+function formatDuration(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 export default function VideoFeed({
-  id,
   name,
-  location,
+  cameraId,
   resolution,
-  wsUrl,
-  onExpand,
-  onStatsUpdate,
-  onNewAlert,
+  connected,
+  isStreaming,
+  isRecording,
+  recordingSeconds,
+  liveFps,
+  activeWorkers,
+  machineryCount,
+  activeViolationCount,
+  frameSrc,
+  audioEnabled,
+  sourceType,
+  sourcePath,
+  availableVideos,
+  redZonePolygon,
+  enableRedZone,
+  onToggleFeed,
+  onSnapshot,
+  onToggleRecording,
+  onToggleAudio,
+  onSetSource,
+  onRefreshVideos,
+  onSetRedZone,
 }: VideoFeedProps) {
   const [clockText, setClockText] = useState<string>('');
-  const [connected, setConnected] = useState(false);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [liveFps, setLiveFps] = useState(0);
-  const [liveDetections, setLiveDetections] = useState(0);
-  const [isRecording, setIsRecording] = useState(false);
-  const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isDrawingZone, setIsDrawingZone] = useState(false);
+  const [draftPoints, setDraftPoints] = useState<number[][]>([]);
+  const [cursorPt, setCursorPt] = useState<[number, number] | null>(null);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const [videoTab, setVideoTab] = useState<SourceType>(sourceType);
+  const [selectedVideo, setSelectedVideo] = useState<string>('');
+  const [customVideoPath, setCustomVideoPath] = useState<string>('');
 
-  // Deduplicate dual-path alerts (standalone event + frame payload) with bounded FIFO eviction.
-  const emitViolationAlert = useCallback((violation: ViolationAlertPayload) => {
-    if (!onNewAlert) return;
-    const alertId = violation.id || `viol-${violation.violation_type}-${Date.now()}`;
-    if (seenAlertIdsRef.current.has(alertId)) return;
-
-    seenAlertIdsRef.current.add(alertId);
-    if (seenAlertIdsRef.current.size > MAX_SEEN_ALERT_IDS) {
-      const oldest = seenAlertIdsRef.current.values().next().value;
-      if (oldest) seenAlertIdsRef.current.delete(oldest);
-    }
-
-    onNewAlert({
-      id: alertId,
-      message: violation.message,
-      severity: violation.severity || 'high',
-      timestamp: violation.timestamp,
-    });
-  }, [onNewAlert]);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const syncClock = () => setClockText(new Date().toLocaleTimeString());
-    syncClock();
-    const interval = setInterval(syncClock, 1000);
-    return () => clearInterval(interval);
+    setVideoTab(sourceType);
+    if (sourceType === 'video' && sourcePath) {
+      if (availableVideos.includes(sourcePath)) {
+        setSelectedVideo(sourcePath);
+      } else {
+        setSelectedVideo('__custom__');
+        setCustomVideoPath(sourcePath);
+      }
+    } else if (!selectedVideo && availableVideos.length > 0) {
+      setSelectedVideo(availableVideos[0]);
+    }
+  }, [sourceType, sourcePath, availableVideos, selectedVideo]);
+
+  useEffect(() => {
+    const updateClock = () => setClockText(new Date().toLocaleTimeString([], { hour12: false }));
+    updateClock();
+    const timer = setInterval(updateClock, 1000);
+    return () => clearInterval(timer);
   }, []);
 
-  const connectWebSocket = useCallback(() => {
-    if (!wsUrl) return;
-
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setConnected(true);
-      onNewAlert?.({ message: 'Dashboard connected to server', severity: 'info' });
-    };
-
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-
-        if (msg.type === 'feed_status') {
-          setIsStreaming(msg.streaming);
-          if (!msg.streaming) {
-            setFrameSrc(null);
-            setLiveFps(0);
-            setLiveDetections(0);
-          }
-          if (msg.message) {
-            onNewAlert?.({ message: msg.message, severity: 'info' });
-          }
-        } else if (msg.type === 'frame' && msg.camera_id === id) {
-          const frameMsg = msg as FrameMessage;
-          setFrameSrc(`data:image/jpeg;base64,${frameMsg.data}`);
-          setLiveFps(frameMsg.fps);
-          setLiveDetections(frameMsg.detection_count);
-          setIsRecording(frameMsg.is_recording);
-          setIsStreaming(true);
-
-          onStatsUpdate?.({
-            fps: frameMsg.fps,
-            activeDetections: frameMsg.detection_count,
-            totalDetections: frameMsg.total_detections,
-            isRecording: frameMsg.is_recording,
-            uptime: frameMsg.uptime_seconds,
-          });
-
-          if (Array.isArray(frameMsg.violations) && frameMsg.violations.length > 0) {
-            frameMsg.violations.forEach(emitViolationAlert);
-          }
-        } else if (msg.type === 'violation_alert') {
-          emitViolationAlert(msg as ViolationAlertPayload);
-        } else if (msg.type === 'recording_status') {
-          setIsRecording(msg.recording);
-          if (msg.message) {
-            onNewAlert?.({ message: msg.message, severity: msg.recording ? 'high' : 'info' });
-          }
-        } else if (msg.type === 'snapshot_saved') {
-          if (msg.message) {
-            onNewAlert?.({ message: msg.message, severity: 'info' });
-          }
-          // Trigger browser download directly from the base64 payload without needing a static file route.
-          if (msg.success && msg.data) {
-            const link = document.createElement('a');
-            link.href = `data:image/jpeg;base64,${msg.data}`;
-            link.download = msg.filename;
-            link.click();
-          }
-        }
-      } catch {
-        return;
-      }
-    };
-
-    ws.onclose = () => {
-      setConnected(false);
-      setIsStreaming(false);
-      setFrameSrc(null);
-      setLiveFps(0);
-      setLiveDetections(0);
-      // Schedule automatic reconnect if the inference server restarts or drops.
-      reconnectTimerRef.current = setTimeout(connectWebSocket, RECONNECT_DELAY_MS);
-    };
-
-    ws.onerror = () => ws.close();
-  }, [wsUrl, id, onStatsUpdate, onNewAlert, emitViolationAlert]);
-
   useEffect(() => {
-    connectWebSocket();
-    return () => {
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      wsRef.current?.close();
-    };
-  }, [connectWebSocket]);
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
-  const sendCommand = (type: string) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type }));
+  const handleFullscreen = async () => {
+    if (!viewportRef.current) return;
+    try {
+      if (!document.fullscreenElement) {
+        await viewportRef.current.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      return;
     }
   };
 
-  const toggleFeed = () => {
-    sendCommand(isStreaming ? 'stop_feed' : 'start_feed');
+  const getNormalizedCoords = (e: React.MouseEvent<SVGSVGElement>): [number, number] | null => {
+    const el = stageRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return [Number(nx.toFixed(4)), Number(ny.toFixed(4))];
   };
 
-  const toggleRecording = () => {
-    if (isStreaming) {
-      sendCommand(isRecording ? 'stop_recording' : 'start_recording');
+  const handleStageClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!isDrawingZone) return;
+    const coords = getNormalizedCoords(e);
+    if (!coords) return;
+
+    setDraftPoints((prev) => {
+      if (prev.length > 0) {
+        const [lx, ly] = prev[prev.length - 1];
+        if (Math.hypot(coords[0] - lx, coords[1] - ly) < 0.008) {
+          return prev;
+        }
+      }
+      const next = [...prev, coords];
+      if (next.length >= 3) {
+        onSetRedZone(next);
+      }
+      return next;
+    });
+  };
+
+  const handleStageDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!isDrawingZone) return;
+    e.preventDefault();
+    if (draftPoints.length >= 3) {
+      onSetRedZone(draftPoints);
+      setIsDrawingZone(false);
+      setCursorPt(null);
     }
   };
 
-  const takeSnapshot = () => {
-    if (isStreaming) {
-      sendCommand('snapshot');
+  const handleStageMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!isDrawingZone) return;
+    const coords = getNormalizedCoords(e);
+    if (coords) setCursorPt(coords);
+  };
+
+  const handleToggleDrawZone = () => {
+    if (!isDrawingZone) {
+      setDraftPoints([]);
+      setCursorPt(null);
+      setIsDrawingZone(true);
+    } else {
+      if (draftPoints.length >= 3) {
+        onSetRedZone(draftPoints);
+      }
+      setIsDrawingZone(false);
+      setCursorPt(null);
     }
   };
 
-  const currentStatus: FeedStatus = !connected
+  const handleClearZone = () => {
+    setDraftPoints([]);
+    setCursorPt(null);
+    setIsDrawingZone(false);
+    onSetRedZone([]);
+  };
+
+  const handleSwitchWebcam = () => {
+    setVideoTab('webcam');
+    if (sourceType !== 'webcam') {
+      onSetSource('webcam', '');
+    }
+  };
+
+  const handleSelectDemoTab = () => {
+    setVideoTab('video');
+    onRefreshVideos();
+    const target = selectedVideo && selectedVideo !== '__custom__'
+      ? selectedVideo
+      : availableVideos[0] || '';
+    if (target) {
+      setSelectedVideo(target);
+      onSetSource('video', target);
+    } else {
+      setSelectedVideo('__custom__');
+    }
+  };
+
+  const handleVideoDropdownChange = (val: string) => {
+    setSelectedVideo(val);
+    if (val && val !== '__custom__') {
+      onSetSource('video', val);
+    }
+  };
+
+  const handleLoadCustomVideo = () => {
+    const trimmed = customVideoPath.trim();
+    if (trimmed) {
+      onSetSource('video', trimmed);
+    }
+  };
+
+  const streamState = !connected
+    ? 'OFFLINE'
+    : !isStreaming
+      ? 'STANDBY'
+      : isRecording
+        ? `REC ${formatDuration(recordingSeconds)}`
+        : 'LIVE';
+
+  const streamStateClass = !connected
     ? 'offline'
     : !isStreaming
       ? 'idle'
@@ -237,87 +235,291 @@ export default function VideoFeed({
         ? 'recording'
         : 'live';
 
+  // Render SVG preview during interactive drawing or while standby with an armed zone.
+  const displayedPolygon = isDrawingZone
+    ? draftPoints
+    : !isStreaming && enableRedZone
+      ? redZonePolygon
+      : [];
+
+  const svgPointsAttr = displayedPolygon
+    .map(([x, y]) => `${(x * 1000).toFixed(1)},${(y * 562.5).toFixed(1)}`)
+    .join(' ');
+
+  const displayTitle =
+    sourceType === 'video' && sourcePath
+      ? `Demo Feed: ${sourcePath.split('/').pop()}`
+      : name;
+
   return (
-    <div className="video-feed-card" style={{ height: '100%', width: '100%' }}>
-      <div
-        className="video-container"
-        style={{ aspectRatio: '16/9', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-      >
+    <section className="monitor-card" ref={viewportRef}>
+      <div className="monitor-card-header">
+        <div className="camera-meta-group">
+          <span className="camera-tag">
+            {sourceType === 'video' ? 'DEMO MP4' : cameraId.toUpperCase()}
+          </span>
+          <h2 className="camera-title">{displayTitle}</h2>
+          <span className="camera-res">{resolution}</span>
+        </div>
+
+        <div className="camera-hud-right">
+          {isStreaming && machineryCount > 0 && (
+            <span className="hud-pill warn">
+              {machineryCount} MACHINERY
+            </span>
+          )}
+          {isStreaming && (
+            <span className={`hud-pill ${activeViolationCount > 0 ? 'danger' : 'safe'}`}>
+              {activeViolationCount > 0
+                ? `${activeViolationCount} ACTIVE VIOLATION${activeViolationCount > 1 ? 'S' : ''}`
+                : `${activeWorkers} WORKER${activeWorkers === 1 ? '' : 'S'} IN FRAME`}
+            </span>
+          )}
+          <span className="hud-clock">{clockText}</span>
+          <span className={`stream-pill ${streamStateClass}`}>
+            <span className="stream-dot" />
+            {streamState}
+          </span>
+        </div>
+      </div>
+
+      <div className="source-switcher-bar">
+        <div className="source-seg-group" role="group" aria-label="Video input source">
+          <button
+            type="button"
+            className={`seg-btn ${videoTab === 'webcam' ? 'active' : ''}`}
+            disabled={!connected}
+            onClick={handleSwitchWebcam}
+          >
+            Webcam (Cam 0)
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${videoTab === 'video' ? 'active' : ''}`}
+            disabled={!connected}
+            onClick={handleSelectDemoTab}
+          >
+            Demo Video
+          </button>
+        </div>
+
+        {videoTab === 'video' && (
+          <div className="video-file-controls">
+            <select
+              aria-label="Select local demo video"
+              className="industrial-select"
+              value={selectedVideo}
+              disabled={!connected}
+              onChange={(e) => handleVideoDropdownChange(e.target.value)}
+            >
+              {availableVideos.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+              <option value="__custom__">Custom .mp4 path...</option>
+            </select>
+
+            {selectedVideo === '__custom__' && (
+              <div className="custom-path-group">
+                <input
+                  type="text"
+                  className="industrial-input"
+                  placeholder="demo_videos/sample.mp4"
+                  value={customVideoPath}
+                  onChange={(e) => setCustomVideoPath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="ctrl-btn primary"
+                  disabled={!connected || !customVideoPath.trim()}
+                  onClick={handleLoadCustomVideo}
+                >
+                  Load
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="btn-xs-ghost"
+              disabled={!connected}
+              onClick={onRefreshVideos}
+              title="Rescan demo_videos/ folder for .mp4 files"
+            >
+              Rescan Folder
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className={`video-stage ${isDrawingZone ? 'drawing-cursor' : ''}`} ref={stageRef}>
         {frameSrc && isStreaming && (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={frameSrc} alt={`${name} live feed`} className="video-frame-img" />
+          <img src={frameSrc} alt={`${displayTitle} annotated feed`} className="video-frame-img" />
         )}
 
-        {connected && !isStreaming && (
-          <div style={{ zIndex: 5, textAlign: 'center' }}>
-            <button
-              onClick={toggleFeed}
-              style={{
-                padding: '12px 24px',
-                fontSize: '1rem',
-                fontWeight: '600',
-                background: 'var(--accent-cyan)',
-                color: '#fff',
-                border: 'none',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                boxShadow: '0 4px 12px rgba(6, 182, 212, 0.4)',
-              }}
-            >
-              ▶ Start Camera Feed
+        {connected && !isStreaming && !isDrawingZone && (
+          <div className="stage-placeholder">
+            <div className="placeholder-title">
+              {sourceType === 'video' ? 'Demo Video Ready' : 'Camera Feed on Standby'}
+            </div>
+            <p className="placeholder-sub">
+              Start the stream to run YOLOv11n PPE compliance, Red Zone polygon checks, and COCO machinery proximity detection.
+            </p>
+            <button type="button" className="btn-primary-lg" onClick={onToggleFeed}>
+              Start {sourceType === 'video' ? 'Video Stream' : 'Camera Feed'}
             </button>
           </div>
         )}
 
         {!connected && (
-          <div className="video-connecting">
+          <div className="stage-placeholder">
             <div className="connecting-spinner" />
-            <span>Connecting to server…</span>
+            <div className="placeholder-title">Waiting for Inference Server</div>
+            <p className="placeholder-sub">Connecting to ws://localhost:8765...</p>
           </div>
         )}
 
-        {liveDetections > 0 && isStreaming && (
-          <div className="badge-ai-detection">🎯 AI: {liveDetections}</div>
+        {(isDrawingZone || displayedPolygon.length >= 3) && (
+          <svg
+            className={`redzone-svg-layer ${isDrawingZone ? 'interactive' : ''}`}
+            viewBox="0 0 1000 562.5"
+            preserveAspectRatio="none"
+            onClick={handleStageClick}
+            onDoubleClick={handleStageDoubleClick}
+            onMouseMove={handleStageMouseMove}
+          >
+            {displayedPolygon.length >= 3 && (
+              <polygon
+                points={svgPointsAttr}
+                fill="rgba(239, 68, 68, 0.22)"
+                stroke="#ef4444"
+                strokeWidth="3"
+              />
+            )}
+            {isDrawingZone && displayedPolygon.length > 0 && displayedPolygon.length < 3 && (
+              <polyline
+                points={svgPointsAttr}
+                fill="none"
+                stroke="#ef4444"
+                strokeWidth="3"
+              />
+            )}
+            {isDrawingZone && displayedPolygon.length > 0 && cursorPt && (
+              <line
+                x1={displayedPolygon[displayedPolygon.length - 1][0] * 1000}
+                y1={displayedPolygon[displayedPolygon.length - 1][1] * 562.5}
+                x2={cursorPt[0] * 1000}
+                y2={cursorPt[1] * 562.5}
+                stroke="#f59e0b"
+                strokeWidth="2"
+                strokeDasharray="6 4"
+              />
+            )}
+            {displayedPolygon.map(([nx, ny], idx) => (
+              <circle
+                key={idx}
+                cx={nx * 1000}
+                cy={ny * 562.5}
+                r="6"
+                fill="#f59e0b"
+                stroke="#0b0f17"
+                strokeWidth="2"
+              />
+            ))}
+          </svg>
         )}
 
-        <div className={`badge-status status-${currentStatus}`}>
-          <span className={`status-pulse-dot ${currentStatus}`}></span>
-          {STATUS_LABELS[currentStatus]}
-        </div>
+        {isDrawingZone && (
+          <div className="draw-zone-banner">
+            RED ZONE EDITOR: Click stage to place polygon vertices ({draftPoints.length} placed, min 3) &middot; Double-click or click Finish Zone to lock
+          </div>
+        )}
 
         {isStreaming && liveFps > 0 && (
-          <div className="badge-fps">{liveFps.toFixed(0)} FPS</div>
+          <div className="stage-fps-overlay">{liveFps.toFixed(1)} FPS</div>
         )}
+      </div>
 
-        <div className="video-timestamp">{clockText}</div>
+      <div className="video-control-bar">
+        <div className="control-group">
+          <button
+            type="button"
+            className={`ctrl-btn ${isStreaming ? 'danger-outline' : 'primary'}`}
+            disabled={!connected}
+            onClick={onToggleFeed}
+          >
+            {isStreaming ? 'Stop Feed' : 'Start Feed'}
+          </button>
 
-        {isStreaming && (
-          <div className="video-controls">
-            <button onClick={toggleFeed} title="Stop Feed">⏹</button>
-            <button onClick={() => onExpand?.(id)} title="Fullscreen">⛶</button>
-            <button
-              onClick={toggleRecording}
-              title={isRecording ? 'Stop Recording' : 'Start Recording'}
-              style={{ color: isRecording ? 'var(--accent-red)' : '' }}
-            >
-              ⏺
-            </button>
-            <button onClick={takeSnapshot} title="Snapshot">📸</button>
-          </div>
-        )}
+          <button
+            type="button"
+            className="ctrl-btn"
+            disabled={!connected || !isStreaming}
+            onClick={onSnapshot}
+            title="Capture and download high-resolution JPEG snapshot"
+          >
+            Snapshot
+          </button>
 
-        <div className="video-info-overlay">
-          <div className="video-name">{name}</div>
-          <div className="video-meta">
-            <span>{location}</span>
-            <span className="separator">•</span>
-            <span>{resolution}</span>
-          </div>
+          <button
+            type="button"
+            className={`ctrl-btn ${isRecording ? 'recording-active' : ''}`}
+            disabled={!connected || !isStreaming}
+            onClick={onToggleRecording}
+          >
+            <span className={`rec-dot ${isRecording ? 'active' : ''}`} />
+            {isRecording ? `Stop Recording (REC ${formatDuration(recordingSeconds)})` : 'Record'}
+          </button>
+
+          <button
+            type="button"
+            className={`ctrl-btn ${isDrawingZone ? 'zone-drawing' : redZonePolygon.length >= 3 ? 'danger-outline' : ''}`}
+            disabled={!connected}
+            onClick={handleToggleDrawZone}
+            title="Click vertices on the video frame to define a restricted Red Zone polygon"
+          >
+            {isDrawingZone
+              ? draftPoints.length >= 3
+                ? `Finish Zone (${draftPoints.length} pts)`
+                : `Cancel Draw (${draftPoints.length}/3)`
+              : redZonePolygon.length >= 3
+                ? `Redraw Zone (${redZonePolygon.length} pts)`
+                : 'Draw Red Zone'}
+          </button>
+
+          <button
+            type="button"
+            className="ctrl-btn"
+            disabled={!connected || (!isDrawingZone && redZonePolygon.length === 0 && draftPoints.length === 0)}
+            onClick={handleClearZone}
+            title="Remove active Red Zone polygon"
+          >
+            Clear Zone
+          </button>
+        </div>
+
+        <div className="control-group">
+          <button
+            type="button"
+            className={`ctrl-btn ${audioEnabled ? 'audio-on' : ''}`}
+            onClick={onToggleAudio}
+            title="Toggle Web Audio alarm beep when high-severity violations occur"
+          >
+            {audioEnabled ? 'Audio Alert: ON' : 'Audio Alert: MUTED'}
+          </button>
+
+          <button
+            type="button"
+            className="ctrl-btn"
+            onClick={handleFullscreen}
+            title="Toggle fullscreen monitor view"
+          >
+            {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+          </button>
         </div>
       </div>
-    </div>
+    </section>
   );
 }

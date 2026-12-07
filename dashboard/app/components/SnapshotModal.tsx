@@ -13,6 +13,7 @@ interface SnapshotModalProps {
 function getBadgeVariant(type: string): string {
   if (type === 'NO_HELMET') return 'helmet';
   if (type === 'NO_VEST') return 'vest';
+  if (type === 'RED_ZONE_BREACH') return 'redzone';
   return 'helmet';
 }
 

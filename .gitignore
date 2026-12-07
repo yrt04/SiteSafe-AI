@@ -9,6 +9,9 @@ dashboard/out/
 dashboard/dist/
 
 datasets/
+demo_videos/*.mp4
+!demo_videos/construction_site_demo.mp4
+demo_videos/*.avi
 screenshots/*.jpg
 recordings/*.avi
 exports/*.csv

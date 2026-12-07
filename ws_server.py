@@ -56,6 +56,7 @@ PALETTE = [
 VIOLATION_LABELS = {
     "NO_HELMET": "PPE Violation: Worker without safety helmet (NO_HELMET)",
     "NO_VEST": "PPE Violation: Worker without high-visibility vest (NO_VEST)",
+    "RED_ZONE_BREACH": "Hazard Breach: Worker inside Red Zone or machinery proximity (RED_ZONE_BREACH)",
 }
 
 
@@ -1174,6 +1175,8 @@ class VideoStreamer:
                     await asyncio.sleep(0.002)
                     continue
 
+                self._draw_red_zone_overlay(frame)
+
                 results = self.model.predict(
                     source=frame,
                     conf=self.confidence_threshold,
@@ -1182,14 +1185,24 @@ class VideoStreamer:
                     device=self.device,
                 )
                 detections = self._annotate_frame(frame, results)
-                machinery_boxes = []
+                machinery_boxes = self._detect_and_draw_machinery(frame)
 
                 ppe_violations = evaluate_ppe_compliance(
                     detections,
                     require_helmet=self.require_helmet,
                     require_vest=self.require_vest,
                 )
-                frame_violations = ppe_violations
+                red_zone_violations = evaluate_red_zone_and_machinery(
+                    detections=detections,
+                    frame_width=frame.shape[1],
+                    frame_height=frame.shape[0],
+                    red_zone_polygon=self.red_zone_polygon,
+                    enable_red_zone=self.enable_red_zone,
+                    machinery_boxes=machinery_boxes,
+                    enable_machinery_proxy=self.enable_machinery_proxy,
+                    machinery_proximity_px=self.machinery_proximity_px,
+                )
+                frame_violations = ppe_violations + red_zone_violations
 
                 if frame_violations:
                     self._draw_violations(frame, frame_violations)

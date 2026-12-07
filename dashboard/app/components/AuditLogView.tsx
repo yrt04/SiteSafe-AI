@@ -19,12 +19,14 @@ const FILTERS: ReadonlyArray<{ id: AuditFilter; label: string }> = [
   { id: 'ALL', label: 'ALL' },
   { id: 'NO_HELMET', label: 'NO_HELMET' },
   { id: 'NO_VEST', label: 'NO_VEST' },
+  { id: 'RED_ZONE_BREACH', label: 'RED_ZONE_BREACH' },
   { id: 'UNACKNOWLEDGED', label: 'UNACKNOWLEDGED' },
 ];
 
 function getBadgeVariant(type: string): string {
   if (type === 'NO_HELMET') return 'helmet';
   if (type === 'NO_VEST') return 'vest';
+  if (type === 'RED_ZONE_BREACH') return 'redzone';
   return 'helmet';
 }
 
@@ -48,7 +50,7 @@ export default function AuditLogView({
             <button
               key={f.id}
               type="button"
-              className={`filter-pill ${activeFilter === f.id ? 'active' : ''}`}
+              className={`filter-pill ${f.id === 'RED_ZONE_BREACH' ? 'pill-redzone' : ''} ${activeFilter === f.id ? 'active' : ''}`}
               onClick={() => onSelectFilter(f.id)}
             >
               {f.label}

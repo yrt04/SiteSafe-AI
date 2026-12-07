@@ -131,7 +131,7 @@ def get_violations(
     """
     params: list = []
 
-    if normalized_filter in ("NO_HELMET", "NO_VEST"):
+    if normalized_filter in ("NO_HELMET", "NO_VEST", "RED_ZONE_BREACH"):
         query += " WHERE violation_type = ?"
         params.append(normalized_filter)
     elif normalized_filter == "UNACKNOWLEDGED":

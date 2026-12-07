@@ -12,12 +12,14 @@ interface AlertsListProps {
 function formatViolationLabel(type: string): string {
   if (type === 'NO_HELMET') return 'Missing Safety Helmet';
   if (type === 'NO_VEST') return 'Missing High-Vis Vest';
+  if (type === 'RED_ZONE_BREACH') return 'Red Zone / Machinery Breach';
   return type;
 }
 
 function getBadgeVariant(type: string): string {
   if (type === 'NO_HELMET') return 'helmet';
   if (type === 'NO_VEST') return 'vest';
+  if (type === 'RED_ZONE_BREACH') return 'redzone';
   return 'helmet';
 }
 
