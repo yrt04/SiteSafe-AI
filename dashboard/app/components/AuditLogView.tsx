@@ -12,6 +12,7 @@ interface AuditLogViewProps {
   onSelectFilter: (filter: AuditFilter) => void;
   onRefresh: () => void;
   onExportCsv: () => void;
+  onAcknowledgeAll: () => void;
   onInspect: (record: ViolationRecord) => void;
   onAcknowledge: (id: number) => void;
 }
@@ -21,6 +22,9 @@ const FILTERS: ReadonlyArray<{ id: AuditFilter; label: string }> = [
   { id: 'NO_HELMET', label: 'NO_HELMET' },
   { id: 'NO_VEST', label: 'NO_VEST' },
   { id: 'RED_ZONE_BREACH', label: 'RED_ZONE_BREACH' },
+  { id: 'NO_GOGGLES', label: 'NO_GOGGLES' },
+  { id: 'NO_GLOVES', label: 'NO_GLOVES' },
+  { id: 'NO_BOOTS', label: 'NO_BOOTS' },
   { id: 'UNACKNOWLEDGED', label: 'UNACKNOWLEDGED' },
 ];
 
@@ -28,12 +32,18 @@ const HAZARD_LABELS: Record<string, string> = {
   NO_HELMET: 'Missing Safety Helmet (NO_HELMET)',
   NO_VEST: 'Missing High-Vis Vest (NO_VEST)',
   RED_ZONE_BREACH: 'Red Zone / Machinery Breach',
+  NO_GOGGLES: 'Missing Safety Goggles (NO_GOGGLES)',
+  NO_GLOVES: 'Missing Safety Gloves (NO_GLOVES)',
+  NO_BOOTS: 'Missing Safety Boots (NO_BOOTS)',
 };
 
 function getBadgeVariant(type: string): string {
   if (type === 'NO_HELMET') return 'helmet';
   if (type === 'NO_VEST') return 'vest';
   if (type === 'RED_ZONE_BREACH') return 'redzone';
+  if (type === 'NO_GOGGLES') return 'goggles';
+  if (type === 'NO_GLOVES') return 'gloves';
+  if (type === 'NO_BOOTS') return 'boots';
   return 'helmet';
 }
 
@@ -47,6 +57,7 @@ export default function AuditLogView({
   onSelectFilter,
   onRefresh,
   onExportCsv,
+  onAcknowledgeAll,
   onInspect,
   onAcknowledge,
 }: AuditLogViewProps) {
@@ -60,6 +71,9 @@ export default function AuditLogView({
     { key: 'NO_HELMET', label: 'NO_HELMET', count: analytics.by_type.NO_HELMET || 0, barClass: 'bar-helmet' },
     { key: 'NO_VEST', label: 'NO_VEST', count: analytics.by_type.NO_VEST || 0, barClass: 'bar-vest' },
     { key: 'RED_ZONE_BREACH', label: 'RED_ZONE_BREACH', count: analytics.by_type.RED_ZONE_BREACH || 0, barClass: 'bar-redzone' },
+    { key: 'NO_GOGGLES', label: 'NO_GOGGLES', count: analytics.by_type.NO_GOGGLES || 0, barClass: 'bar-goggles' },
+    { key: 'NO_GLOVES', label: 'NO_GLOVES', count: analytics.by_type.NO_GLOVES || 0, barClass: 'bar-gloves' },
+    { key: 'NO_BOOTS', label: 'NO_BOOTS', count: analytics.by_type.NO_BOOTS || 0, barClass: 'bar-boots' },
   ];
 
   const topHazardRow = [...typeRows].sort((a, b) => b.count - a.count)[0];
@@ -156,6 +170,19 @@ export default function AuditLogView({
           </div>
 
           <div className="toolbar-actions">
+            <button
+              type="button"
+              className="ctrl-btn ack-all"
+              disabled={!connected || unacknowledgedCount === 0}
+              onClick={onAcknowledgeAll}
+              title={
+                unacknowledgedCount > 0
+                  ? `Mark all ${unacknowledgedCount} pending violations as acknowledged`
+                  : 'No pending violations to acknowledge'
+              }
+            >
+              Acknowledge All{unacknowledgedCount > 0 ? ` (${unacknowledgedCount})` : ''}
+            </button>
             <button
               type="button"
               className="ctrl-btn"

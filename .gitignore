@@ -15,6 +15,7 @@ demo_videos/*.avi
 screenshots/*.jpg
 recordings/*.avi
 exports/*.csv
+logs/
 sitesafe_audit.db
 sitesafe_audit.db-*
 

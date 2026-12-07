@@ -897,6 +897,14 @@ html, body {
   border-color: rgba(249, 115, 22, 0.55);
   color: #fb923c;
 }
+.ctrl-btn.ack-all {
+  background: var(--safe-bg);
+  border-color: var(--safe-border);
+  color: var(--safe-emerald);
+}
+.ctrl-btn.ack-all:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.22);
+}
 
 .btn-primary-lg {
   margin-top: 6px;
@@ -1110,6 +1118,21 @@ html, body {
   color: #fb923c;
   border: 1px solid rgba(249, 115, 22, 0.5);
 }
+.vtype-badge.goggles {
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  border: 1px solid rgba(139, 92, 246, 0.45);
+}
+.vtype-badge.gloves {
+  background: rgba(20, 184, 166, 0.16);
+  color: #2dd4bf;
+  border: 1px solid rgba(20, 184, 166, 0.45);
+}
+.vtype-badge.boots {
+  background: rgba(99, 102, 241, 0.16);
+  color: #818cf8;
+  border: 1px solid rgba(99, 102, 241, 0.45);
+}
 
 .btn-xs-ghost {
   background: transparent;
@@ -1186,9 +1209,9 @@ html, body {
 }
 
 .hazard-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
 }
 
 .hazard-bar-row {
@@ -1232,6 +1255,15 @@ html, body {
 }
 .progress-fill.bar-redzone {
   background: #f97316;
+}
+.progress-fill.bar-goggles {
+  background: #8b5cf6;
+}
+.progress-fill.bar-gloves {
+  background: #14b8a6;
+}
+.progress-fill.bar-boots {
+  background: #6366f1;
 }
 
 .triage-metrics-row {

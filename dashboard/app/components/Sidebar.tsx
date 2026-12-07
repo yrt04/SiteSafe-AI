@@ -84,6 +84,17 @@ export default function Sidebar({
             </span>
           </div>
           <div className="telemetry-rules">
+            <span className={`rule-chip ${settings.require_goggles ? 'enabled' : 'disabled'}`}>
+              GOG {settings.require_goggles ? 'ON' : 'OFF'}
+            </span>
+            <span className={`rule-chip ${settings.require_gloves ? 'enabled' : 'disabled'}`}>
+              GLV {settings.require_gloves ? 'ON' : 'OFF'}
+            </span>
+            <span className={`rule-chip ${settings.require_boots ? 'enabled' : 'disabled'}`}>
+              BTS {settings.require_boots ? 'ON' : 'OFF'}
+            </span>
+          </div>
+          <div className="telemetry-rules">
             <span className={`rule-chip ${settings.enable_red_zone && redZoneVertexCount >= 3 ? 'hazard' : 'disabled'}`}>
               ROI {settings.enable_red_zone ? (redZoneVertexCount >= 3 ? `${redZoneVertexCount}PT` : 'READY') : 'OFF'}
             </span>

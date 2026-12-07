@@ -6,8 +6,16 @@ const net = require('net');
 const fs = require('fs');
 
 const WS_PORT = 8765;
-const WS_READY_TIMEOUT_MS = 15000;
+const WS_READY_TIMEOUT_MS = 25000;
 const WS_POLL_INTERVAL_MS = 150;
+
+const ICON_ICO = path.join(__dirname, 'assets', 'icon.ico');
+const ICON_PNG = path.join(__dirname, 'assets', 'icon.png');
+const APP_ICON = fs.existsSync(ICON_ICO) ? ICON_ICO : ICON_PNG;
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.kfu.sitesafeai');
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -25,9 +33,12 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+let splashWindow = null;
 let mainWindow = null;
 let pythonProcess = null;
 let spawnedByElectron = false;
+let pythonLogFd = null;
+let pythonLogPath = '';
 let staticServer = null;
 
 function resolvePythonExecutable(repoRoot) {
@@ -43,6 +54,52 @@ function resolvePythonExecutable(repoRoot) {
     }
   }
   return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function updateSplashStatus(text) {
+  if (!splashWindow || splashWindow.isDestroyed()) return;
+  splashWindow.webContents
+    .executeJavaScript(`window.setSplashStatus && window.setSplashStatus(${JSON.stringify(text)});`)
+    .catch(() => {});
+}
+
+function showSplashError(text) {
+  if (!splashWindow || splashWindow.isDestroyed()) return;
+  splashWindow.webContents
+    .executeJavaScript(`window.setSplashError && window.setSplashError(${JSON.stringify(text)});`)
+    .catch(() => {});
+}
+
+function createSplashWindow() {
+  splashWindow = new BrowserWindow({
+    width: 460,
+    height: 300,
+    frame: false,
+    transparent: false,
+    backgroundColor: '#0b1120',
+    alwaysOnTop: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    center: true,
+    show: true,
+    icon: APP_ICON,
+    title: 'SiteSafe AI',
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  });
+
+  splashWindow.loadFile(path.join(__dirname, 'splash.html'));
+
+  splashWindow.on('closed', () => {
+    splashWindow = null;
+    if (!mainWindow) {
+      stopPythonServer();
+      app.quit();
+    }
+  });
 }
 
 function isPortListening(port, host = '127.0.0.1') {
@@ -70,62 +127,101 @@ async function waitForWebSocketReady(port, timeoutMs = WS_READY_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await isPortListening(port)) {
-      return true;
+      return { ok: true };
     }
     if (pythonProcess && pythonProcess.exitCode !== null) {
-      return false;
+      return { ok: false, reason: `Backend exited early (code ${pythonProcess.exitCode}).` };
     }
     await new Promise((r) => setTimeout(r, WS_POLL_INTERVAL_MS));
   }
-  return false;
+  return { ok: false, reason: 'Timed out waiting 25s for ws_server.py on port 8765.' };
+}
+
+function readBackendLogTail() {
+  if (!pythonLogPath || !fs.existsSync(pythonLogPath)) return '';
+  try {
+    const lines = fs.readFileSync(pythonLogPath, 'utf-8').trim().split(/\r?\n/).filter(Boolean);
+    return lines.slice(-2).join(' | ');
+  } catch {
+    return '';
+  }
+}
+
+function closeLogFd() {
+  if (pythonLogFd !== null) {
+    try {
+      fs.closeSync(pythonLogFd);
+    } catch {
+      // Ignore close error
+    }
+    pythonLogFd = null;
+  }
 }
 
 async function ensurePythonServer() {
   if (await isPortListening(WS_PORT)) {
-    console.log(`[Electron] Reusing existing WebSocket server on port ${WS_PORT}`);
+    updateSplashStatus('Connected to active Local Edge AI Engine...');
     spawnedByElectron = false;
-    return;
+    return { ok: true };
   }
 
   const repoRoot = path.resolve(__dirname, '..');
   const scriptPath = path.join(repoRoot, 'ws_server.py');
-  const pythonExecutable = resolvePythonExecutable(repoRoot);
+  if (!fs.existsSync(scriptPath)) {
+    return { ok: false, reason: `Backend script not found: ${scriptPath}` };
+  }
 
-  console.log(`[Electron] Spawning backend: ${pythonExecutable} ${scriptPath}`);
+  const pythonExecutable = resolvePythonExecutable(repoRoot);
+  const logsDir = path.join(repoRoot, 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  pythonLogPath = path.join(logsDir, 'ws_server.log');
+
   try {
+    pythonLogFd = fs.openSync(pythonLogPath, 'w');
+  } catch {
+    pythonLogFd = null;
+  }
+
+  updateSplashStatus('Initializing Local Edge AI Engine (CUDA)...');
+
+  try {
+    const stdioCfg = pythonLogFd !== null ? ['ignore', pythonLogFd, pythonLogFd] : 'ignore';
     pythonProcess = spawn(pythonExecutable, [scriptPath], {
       cwd: repoRoot,
       env: { ...process.env, PYTHONUNBUFFERED: '1' },
       windowsHide: true,
+      stdio: stdioCfg,
     });
     spawnedByElectron = true;
 
-    pythonProcess.stdout.on('data', (chunk) => {
-      process.stdout.write(chunk.toString());
-    });
-    pythonProcess.stderr.on('data', (chunk) => {
-      process.stderr.write(chunk.toString());
-    });
+    let spawnError = null;
     pythonProcess.on('error', (err) => {
-      console.error(`[Electron] Failed to launch Python backend: ${err.message}`);
+      spawnError = err;
     });
-    pythonProcess.on('exit', (code, signal) => {
-      console.log(`[Electron] Python backend exited (code=${code}, signal=${signal})`);
-      pythonProcess = null;
+    pythonProcess.on('exit', () => {
+      closeLogFd();
     });
 
-    const ready = await waitForWebSocketReady(WS_PORT);
-    if (ready) {
-      console.log(`[Electron] WebSocket server ready on ws://localhost:${WS_PORT}`);
-    } else {
-      console.warn('[Electron] WebSocket readiness timed out; opening UI in offline-reconnect mode.');
+    const readiness = await waitForWebSocketReady(WS_PORT, WS_READY_TIMEOUT_MS);
+    if (spawnError) {
+      return { ok: false, reason: `Failed to execute Python (${spawnError.message}).` };
     }
+    if (!readiness.ok) {
+      const tail = readBackendLogTail();
+      return {
+        ok: false,
+        reason: tail ? `${readiness.reason} (${tail})` : readiness.reason,
+      };
+    }
+    return { ok: true };
   } catch (err) {
-    console.error(`[Electron] Error spawning ws_server.py: ${err.message}`);
+    closeLogFd();
+    return { ok: false, reason: `Failed to start ws_server.py: ${err.message}` };
   }
 }
 
 function stopPythonServer() {
+  closeLogFd();
   if (!spawnedByElectron || !pythonProcess || !pythonProcess.pid) {
     return;
   }
@@ -135,7 +231,6 @@ function stopPythonServer() {
 
   try {
     if (process.platform === 'win32') {
-      // Terminate the full Python process tree on Windows so camera and port locks release immediately.
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
     } else {
       process.kill(pid, 'SIGTERM');
@@ -148,6 +243,11 @@ function stopPythonServer() {
 function startStaticServer() {
   return new Promise((resolve, reject) => {
     const outDir = path.resolve(__dirname, 'out');
+    const indexHtml = path.join(outDir, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      reject(new Error("Static UI build missing (dashboard/out/index.html). Run 'npm run build' in dashboard/."));
+      return;
+    }
 
     staticServer = http.createServer((req, res) => {
       let reqPathname = '/';
@@ -160,7 +260,6 @@ function startStaticServer() {
       const relPath = reqPathname === '/' ? 'index.html' : reqPathname.replace(/^\/+/, '');
       let candidate = path.resolve(outDir, relPath);
 
-      // Guard against directory traversal outside dashboard/out
       if (!candidate.startsWith(outDir + path.sep) && candidate !== outDir) {
         res.writeHead(403);
         res.end('Forbidden');
@@ -193,19 +292,31 @@ function startStaticServer() {
   });
 }
 
-function createWindow(port) {
+function createMainWindow(port) {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    show: false,
     backgroundColor: '#0b0f17',
+    icon: APP_ICON,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
     },
     autoHideMenuBar: true,
     title: 'SiteSafe AI - Industrial PPE Command Center',
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.destroy();
+      splashWindow = null;
+    }
+    mainWindow.maximize();
+    mainWindow.show();
+    mainWindow.focus();
   });
 
   mainWindow.loadURL(`http://127.0.0.1:${port}`);
@@ -216,9 +327,25 @@ function createWindow(port) {
 }
 
 app.whenReady().then(async () => {
-  const staticPort = await startStaticServer();
-  await ensurePythonServer();
-  createWindow(staticPort);
+  createSplashWindow();
+
+  let staticPort;
+  try {
+    staticPort = await startStaticServer();
+  } catch (err) {
+    showSplashError(err.message);
+    return;
+  }
+
+  const backendStatus = await ensurePythonServer();
+  if (!backendStatus.ok) {
+    stopPythonServer();
+    showSplashError(backendStatus.reason || 'Failed to start ws_server.py within 25 seconds.');
+    return;
+  }
+
+  updateSplashStatus('Loading Command Center workspace...');
+  createMainWindow(staticPort);
 });
 
 app.on('window-all-closed', () => {

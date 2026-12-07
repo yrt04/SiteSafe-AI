@@ -14,6 +14,9 @@ function getBadgeVariant(type: string): string {
   if (type === 'NO_HELMET') return 'helmet';
   if (type === 'NO_VEST') return 'vest';
   if (type === 'RED_ZONE_BREACH') return 'redzone';
+  if (type === 'NO_GOGGLES') return 'goggles';
+  if (type === 'NO_GLOVES') return 'gloves';
+  if (type === 'NO_BOOTS') return 'boots';
   return 'helmet';
 }
 

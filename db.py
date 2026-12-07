@@ -140,6 +140,9 @@ def get_violation_analytics(db_path: Path | None = None) -> dict:
         "NO_HELMET": 0,
         "NO_VEST": 0,
         "RED_ZONE_BREACH": 0,
+        "NO_GOGGLES": 0,
+        "NO_GLOVES": 0,
+        "NO_BOOTS": 0,
     }
     for r in type_rows:
         vtype = str(r["violation_type"])
@@ -168,7 +171,14 @@ def get_violations(
     """
     params: list = []
 
-    if normalized_filter in ("NO_HELMET", "NO_VEST", "RED_ZONE_BREACH"):
+    if normalized_filter in (
+        "NO_HELMET",
+        "NO_VEST",
+        "RED_ZONE_BREACH",
+        "NO_GOGGLES",
+        "NO_GLOVES",
+        "NO_BOOTS",
+    ):
         query += " WHERE violation_type = ?"
         params.append(normalized_filter)
     elif normalized_filter == "UNACKNOWLEDGED":
@@ -208,6 +218,16 @@ def acknowledge_violation(violation_id: int, db_path: Path | None = None) -> boo
         )
         conn.commit()
         return cursor.rowcount > 0
+
+
+def acknowledge_all_violations(db_path: Path | None = None) -> int:
+    """Mark all pending violations as acknowledged and return the updated row count."""
+    with _db_lock, closing(_connect(db_path)) as conn:
+        cursor = conn.execute(
+            "UPDATE violations SET acknowledged = 1 WHERE acknowledged = 0"
+        )
+        conn.commit()
+        return int(cursor.rowcount)
 
 
 def export_violations_csv(

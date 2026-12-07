@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SiteSafe AI — Starting</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #0b1120;
+      color: #f1f5f9;
+      font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .splash-shell {
+      width: 100%;
+      height: 100%;
+      border: 1px solid #1e293b;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+      padding: 28px 30px 24px;
+      -webkit-app-region: drag;
+    }
+
+    .top-accent {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: linear-gradient(90deg, #10b981 0%, #0ea5e9 65%, #f59e0b 100%);
+    }
+    .top-accent.error {
+      background: #ef4444;
+    }
+
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-top: 6px;
+    }
+
+    .app-icon {
+      width: 64px;
+      height: 64px;
+      border-radius: 14px;
+      flex-shrink: 0;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+
+    .brand-block {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .title-line {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .app-title {
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+    }
+
+    .version-pill {
+      font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 0.66rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+      color: #34d399;
+      letter-spacing: 0.04em;
+    }
+
+    .app-subtitle {
+      font-size: 0.73rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #94a3b8;
+    }
+
+    .spec-chips {
+      display: flex;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    .chip {
+      font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 0.66rem;
+      color: #94a3b8;
+      background: #111827;
+      border: 1px solid #1f2a3d;
+      padding: 4px 8px;
+      border-radius: 4px;
+    }
+
+    .boot-footer {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .status-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-text {
+      font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 0.74rem;
+      color: #cbd5e1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #10b981;
+      flex-shrink: 0;
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.85); }
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      background: #151e2e;
+      border: 1px solid #223049;
+      border-radius: 999px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .progress-shuttle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 42%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0ea5e9, #10b981);
+      animation: slide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    @keyframes slide {
+      0% { left: -42%; }
+      100% { left: 100%; }
+    }
+
+    .error-box {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      background: rgba(239, 68, 68, 0.1);
+      border: 1px solid rgba(239, 68, 68, 0.42);
+      border-radius: 6px;
+      padding: 10px 12px;
+      -webkit-app-region: no-drag;
+    }
+
+    .error-box.visible {
+      display: flex;
+    }
+
+    .error-msg {
+      font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+      font-size: 0.71rem;
+      line-height: 1.4;
+      color: #fca5a5;
+      max-height: 54px;
+      overflow-y: auto;
+      word-break: break-word;
+    }
+
+    .error-actions {
+      display: flex;
+      justify-content: flex-end;
+    }
+
+    .btn-close {
+      background: #ef4444;
+      color: #0b1120;
+      border: none;
+      border-radius: 5px;
+      padding: 5px 14px;
+      font-family: inherit;
+      font-size: 0.76rem;
+      font-weight: 700;
+      cursor: pointer;
+      -webkit-app-region: no-drag;
+    }
+    .btn-close:hover {
+      background: #f87171;
+    }
+  </style>
+</head>
+<body>
+  <div class="splash-shell">
+    <div id="top-accent" class="top-accent"></div>
+
+    <div>
+      <div class="header-row">
+        <img src="./assets/icon.png" alt="SiteSafe AI" class="app-icon" />
+        <div class="brand-block">
+          <div class="title-line">
+            <h1 class="app-title">SiteSafe AI</h1>
+            <span class="version-pill">EDGE v1.0</span>
+          </div>
+          <div class="app-subtitle">Industrial PPE &amp; Hazard Command</div>
+        </div>
+      </div>
+
+      <div id="spec-chips" class="spec-chips">
+        <span class="chip">YOLOv11n PPE</span>
+        <span class="chip">Red Zone ROI</span>
+        <span class="chip">SQLite Audit</span>
+        <span class="chip">PDPL Privacy</span>
+      </div>
+    </div>
+
+    <div id="boot-footer" class="boot-footer">
+      <div class="status-row">
+        <span id="status-text" class="status-text">Initializing Local Edge AI Engine (CUDA)...</span>
+        <span id="status-dot" class="status-dot"></span>
+      </div>
+      <div id="progress-track" class="progress-track">
+        <div class="progress-shuttle"></div>
+      </div>
+    </div>
+
+    <div id="error-box" class="error-box">
+      <div id="error-msg" class="error-msg">Failed to start local AI engine within 25 seconds.</div>
+      <div class="error-actions">
+        <button id="close-btn" type="button" class="btn-close">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById('close-btn').addEventListener('click', () => {
+      window.close();
+    });
+
+    window.setSplashStatus = function (msg) {
+      const el = document.getElementById('status-text');
+      if (el) el.textContent = msg;
+    };
+
+    window.setSplashError = function (msg) {
+      const accent = document.getElementById('top-accent');
+      const footer = document.getElementById('boot-footer');
+      const chips = document.getElementById('spec-chips');
+      const errBox = document.getElementById('error-box');
+      const errMsg = document.getElementById('error-msg');
+      if (accent) accent.classList.add('error');
+      if (footer) footer.style.display = 'none';
+      if (chips) chips.style.display = 'none';
+      if (errMsg) errMsg.textContent = msg;
+      if (errBox) errBox.classList.add('visible');
+    };
+  </script>
+</body>
+</html>

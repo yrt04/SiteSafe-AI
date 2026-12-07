@@ -19,6 +19,9 @@ const INITIAL_SETTINGS: DetectionSettings = {
   cooldown_seconds: 10,
   require_helmet: true,
   require_vest: true,
+  require_goggles: false,
+  require_gloves: false,
+  require_boots: false,
   enable_red_zone: true,
   enable_machinery_proxy: true,
   machinery_proximity_px: 60,
@@ -34,6 +37,9 @@ const INITIAL_ANALYTICS: AuditAnalytics = {
     NO_HELMET: 0,
     NO_VEST: 0,
     RED_ZONE_BREACH: 0,
+    NO_GOGGLES: 0,
+    NO_GLOVES: 0,
+    NO_BOOTS: 0,
   },
 };
 
@@ -167,9 +173,9 @@ export default function Dashboard() {
     setRecentViolations((prev) => [record, ...prev.filter((r) => r.id !== dbId)].slice(0, 25));
     setAuditRecords((prev) => {
       const f = auditFilterRef.current;
-      if (f === 'NO_HELMET' && record.violation_type !== 'NO_HELMET') return prev;
-      if (f === 'NO_VEST' && record.violation_type !== 'NO_VEST') return prev;
-      if (f === 'RED_ZONE_BREACH' && record.violation_type !== 'RED_ZONE_BREACH') return prev;
+      if (f !== 'ALL' && f !== 'UNACKNOWLEDGED' && record.violation_type !== f) {
+        return prev;
+      }
       return [record, ...prev.filter((r) => r.id !== dbId)];
     });
     if (msg.analytics && typeof msg.analytics === 'object') {
@@ -351,6 +357,32 @@ export default function Dashboard() {
             setAuditAnalytics(msg.analytics as AuditAnalytics);
           }
           showTransientBanner(`Violation #${ackId} marked acknowledged`);
+        } else if (msg.type === 'all_violations_acknowledged') {
+          const updatedCount = Number(msg.updated_count ?? 0);
+          setRecentViolations((prev) => prev.map((r) => ({ ...r, acknowledged: 1 })));
+          setAuditRecords((prev) => {
+            if (auditFilterRef.current === 'UNACKNOWLEDGED') {
+              return [];
+            }
+            return prev.map((r) => ({ ...r, acknowledged: 1 }));
+          });
+          setSelectedRecord((prev) => (prev ? { ...prev, acknowledged: 1 } : prev));
+          if (typeof msg.total_count === 'number') {
+            setTotalViolationsLogged(msg.total_count);
+          }
+          if (typeof msg.unacknowledged_count === 'number') {
+            setUnacknowledgedCount(msg.unacknowledged_count);
+          } else {
+            setUnacknowledgedCount(0);
+          }
+          if (msg.analytics && typeof msg.analytics === 'object') {
+            setAuditAnalytics(msg.analytics as AuditAnalytics);
+          }
+          showTransientBanner(
+            updatedCount > 0
+              ? `Marked ${updatedCount} pending violation${updatedCount > 1 ? 's' : ''} as acknowledged`
+              : 'All violations are already acknowledged'
+          );
         } else if (msg.type === 'recording_status') {
           setIsRecording(Boolean(msg.recording));
           if (typeof msg.recording_seconds === 'number') {
@@ -493,6 +525,10 @@ export default function Dashboard() {
     sendJson({ type: 'acknowledge_violation', id });
   };
 
+  const handleAcknowledgeAll = () => {
+    sendJson({ type: 'acknowledge_all_violations', filter_type: auditFilter, limit: 100 });
+  };
+
   const handleSelectFilter = (filter: AuditFilter) => {
     setAuditFilter(filter);
     sendJson({ type: 'get_violations', limit: 100, filter_type: filter });
@@ -513,6 +549,9 @@ export default function Dashboard() {
       cooldown_seconds: next.cooldown_seconds,
       require_helmet: next.require_helmet,
       require_vest: next.require_vest,
+      require_goggles: next.require_goggles,
+      require_gloves: next.require_gloves,
+      require_boots: next.require_boots,
       enable_red_zone: next.enable_red_zone,
       enable_machinery_proxy: next.enable_machinery_proxy,
       machinery_proximity_px: next.machinery_proximity_px,
@@ -696,6 +735,7 @@ export default function Dashboard() {
             onSelectFilter={handleSelectFilter}
             onRefresh={handleRefreshAudit}
             onExportCsv={handleExportCsv}
+            onAcknowledgeAll={handleAcknowledgeAll}
             onInspect={(rec) => setSelectedRecord(rec)}
             onAcknowledge={handleAcknowledge}
           />

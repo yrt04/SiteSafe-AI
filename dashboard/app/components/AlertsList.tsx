@@ -13,6 +13,9 @@ function formatViolationLabel(type: string): string {
   if (type === 'NO_HELMET') return 'Missing Safety Helmet';
   if (type === 'NO_VEST') return 'Missing High-Vis Vest';
   if (type === 'RED_ZONE_BREACH') return 'Red Zone / Machinery Breach';
+  if (type === 'NO_GOGGLES') return 'Missing Safety Goggles';
+  if (type === 'NO_GLOVES') return 'Missing Safety Gloves';
+  if (type === 'NO_BOOTS') return 'Missing Safety Boots';
   return type;
 }
 
@@ -20,6 +23,9 @@ function getBadgeVariant(type: string): string {
   if (type === 'NO_HELMET') return 'helmet';
   if (type === 'NO_VEST') return 'vest';
   if (type === 'RED_ZONE_BREACH') return 'redzone';
+  if (type === 'NO_GOGGLES') return 'goggles';
+  if (type === 'NO_GLOVES') return 'gloves';
+  if (type === 'NO_BOOTS') return 'boots';
   return 'helmet';
 }
 

@@ -15,6 +15,9 @@ const DEFAULT_SETTINGS: DetectionSettings = {
   cooldown_seconds: 10,
   require_helmet: true,
   require_vest: true,
+  require_goggles: false,
+  require_gloves: false,
+  require_boots: false,
   enable_red_zone: true,
   enable_machinery_proxy: true,
   machinery_proximity_px: 60,
@@ -39,6 +42,9 @@ export default function SettingsView({
     Math.abs(draft.cooldown_seconds - serverSettings.cooldown_seconds) > 0.1 ||
     draft.require_helmet !== serverSettings.require_helmet ||
     draft.require_vest !== serverSettings.require_vest ||
+    draft.require_goggles !== serverSettings.require_goggles ||
+    draft.require_gloves !== serverSettings.require_gloves ||
+    draft.require_boots !== serverSettings.require_boots ||
     draft.enable_red_zone !== serverSettings.enable_red_zone ||
     draft.enable_machinery_proxy !== serverSettings.enable_machinery_proxy ||
     draft.machinery_proximity_px !== serverSettings.machinery_proximity_px ||
@@ -166,6 +172,63 @@ export default function SettingsView({
 
         <div className="setting-row">
           <div className="setting-info">
+            <span className="setting-label">Enforce Goggles Rule (NO_GOGGLES)</span>
+            <p className="setting-desc">
+              Evaluate anatomical Head ROI (top 40% height) for safety goggles presence or explicit no_goggle detections.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.require_goggles}
+            className={`toggle-switch ${draft.require_goggles ? 'on' : 'off'}`}
+            onClick={() => setDraft((prev) => ({ ...prev, require_goggles: !prev.require_goggles }))}
+          >
+            <span className="toggle-knob" />
+            <span className="toggle-text">{draft.require_goggles ? 'ENABLED' : 'DISABLED'}</span>
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-label">Enforce Gloves Rule (NO_GLOVES)</span>
+            <p className="setting-desc">
+              Evaluate anatomical Hands/Mid-Body ROI (25% &ndash; 85% height) for protective gloves or explicit no_gloves detections.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.require_gloves}
+            className={`toggle-switch ${draft.require_gloves ? 'on' : 'off'}`}
+            onClick={() => setDraft((prev) => ({ ...prev, require_gloves: !prev.require_gloves }))}
+          >
+            <span className="toggle-knob" />
+            <span className="toggle-text">{draft.require_gloves ? 'ENABLED' : 'DISABLED'}</span>
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-label">Enforce Boots Rule (NO_BOOTS)</span>
+            <p className="setting-desc">
+              Evaluate anatomical Feet/Lower-Body ROI (70% &ndash; 100% height) for safety boots or explicit no_boots detections.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.require_boots}
+            className={`toggle-switch ${draft.require_boots ? 'on' : 'off'}`}
+            onClick={() => setDraft((prev) => ({ ...prev, require_boots: !prev.require_boots }))}
+          >
+            <span className="toggle-knob" />
+            <span className="toggle-text">{draft.require_boots ? 'ENABLED' : 'DISABLED'}</span>
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
             <span className="setting-label">Enable Red Zone Polygon (RED_ZONE_BREACH)</span>
             <p className="setting-desc">
               Overlay interactive restricted polygon ROI and flag workers on footpoint entry, torso-center entry, or &ge;15% bounding-box overlap.
@@ -254,7 +317,7 @@ export default function SettingsView({
           <div className="setting-info">
             <span className="setting-label">Show All 11 Raw Classes (Debug Overlay)</span>
             <p className="setting-desc">
-              When disabled (default), suppress auxiliary classes (none, no_goggle, no_gloves, no_boots) so only workers, core PPE (helmet, vest), machinery, and active violations render.
+              When disabled (default), suppress auxiliary classes (none, no_goggle, no_gloves, no_boots) so only workers, active PPE classes, machinery, and triggered violations render.
             </p>
           </div>
           <button

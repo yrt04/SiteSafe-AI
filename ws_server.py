@@ -53,6 +53,9 @@ BGR_DANGER_CRIMSON = (68, 68, 239)   # #ef4444 violating Person
 BGR_WARN_AMBER = (11, 158, 245)      # #f59e0b MACHINERY
 BGR_PPE_CYAN = (212, 182, 6)         # #06b6d4 helmet
 BGR_PPE_BLUE = (233, 165, 14)        # #0ea5e9 vest
+BGR_PPE_VIOLET = (246, 92, 139)      # #8b5cf6 goggles
+BGR_PPE_TEAL = (166, 184, 20)        # #14b8a6 gloves
+BGR_PPE_INDIGO = (241, 102, 99)      # #6366f1 boots
 BGR_DEBUG_SLATE = (165, 140, 118)    # Auxiliary debug classes
 BGR_PILL_BG = (27, 20, 14)           # Solid dark slate label background
 BGR_PILL_BORDER = (68, 53, 40)
@@ -62,12 +65,18 @@ SHORT_VIOLATION_TAGS = {
     "NO_HELMET": "NO HELMET",
     "NO_VEST": "NO VEST",
     "RED_ZONE_BREACH": "RED ZONE",
+    "NO_GOGGLES": "NO GOGGLES",
+    "NO_GLOVES": "NO GLOVES",
+    "NO_BOOTS": "NO BOOTS",
 }
 
 VIOLATION_LABELS = {
     "NO_HELMET": "PPE Violation: Worker without safety helmet (NO_HELMET)",
     "NO_VEST": "PPE Violation: Worker without high-visibility vest (NO_VEST)",
     "RED_ZONE_BREACH": "Hazard Breach: Worker inside Red Zone or machinery proximity (RED_ZONE_BREACH)",
+    "NO_GOGGLES": "PPE Violation: Worker without safety goggles (NO_GOGGLES)",
+    "NO_GLOVES": "PPE Violation: Worker without safety gloves (NO_GLOVES)",
+    "NO_BOOTS": "PPE Violation: Worker without safety boots (NO_BOOTS)",
 }
 
 
@@ -122,12 +131,21 @@ def evaluate_ppe_compliance(
     detections: list[dict],
     require_helmet: bool = True,
     require_vest: bool = True,
+    require_goggles: bool = False,
+    require_gloves: bool = False,
+    require_boots: bool = False,
 ) -> list[dict]:
-    """Evaluate per-person helmet and vest compliance via anatomical ROI matching."""
+    """Evaluate per-person helmet, vest, goggles, gloves, and boots compliance via anatomical ROI matching."""
     persons = [d for d in detections if d["class"] == "Person"]
     helmets = [d for d in detections if d["class"] == "helmet"]
     no_helmets = [d for d in detections if d["class"] == "no_helmet"]
     vests = [d for d in detections if d["class"] == "vest"]
+    goggles = [d for d in detections if d["class"] == "goggles"]
+    no_goggles = [d for d in detections if d["class"] == "no_goggle"]
+    gloves = [d for d in detections if d["class"] == "gloves"]
+    no_gloves = [d for d in detections if d["class"] == "no_gloves"]
+    boots = [d for d in detections if d["class"] == "boots"]
+    no_boots = [d for d in detections if d["class"] == "no_boots"]
 
     violations: list[dict] = []
 
@@ -136,8 +154,7 @@ def evaluate_ppe_compliance(
         pw = max(1.0, float(px2 - px1))
         ph = max(1.0, float(py2 - py1))
 
-        # Partition Person bounding box into anatomical Head (top 40%) and Torso (20%-80%) ROIs.
-        # Expand head ROI upward (-15% height) so hard hats sitting above the hairline still bind.
+        # Anatomical ROIs partitioned from each detected Person bounding box.
         head_box = [px1, py1, px2, py1 + 0.40 * ph]
         expanded_head_box = [
             px1 - 0.10 * pw,
@@ -152,6 +169,25 @@ def evaluate_ppe_compliance(
             py1 + 0.20 * ph,
             px2 + 0.05 * pw,
             py1 + 0.80 * ph,
+        ]
+
+        person_box = [px1, py1, px2, py2]
+        expanded_person_box = [px1 - 0.08 * pw, py1, px2 + 0.08 * pw, py2]
+
+        hands_box = [px1, py1 + 0.25 * ph, px2, py1 + 0.85 * ph]
+        expanded_hands_box = [
+            px1 - 0.08 * pw,
+            py1 + 0.25 * ph,
+            px2 + 0.08 * pw,
+            py1 + 0.85 * ph,
+        ]
+
+        feet_box = [px1, py1 + 0.70 * ph, px2, py2]
+        expanded_feet_box = [
+            px1 - 0.08 * pw,
+            py1 + 0.70 * ph,
+            px2 + 0.08 * pw,
+            py2 + 0.05 * ph,
         ]
 
         if require_helmet:
@@ -184,6 +220,60 @@ def evaluate_ppe_compliance(
                     "person_bbox": [px1, py1, px2, py2],
                     "person_confidence": person["confidence"],
                     "reason": "missing_vest_in_torso_region",
+                })
+
+        if require_goggles:
+            has_no_goggles = any(
+                matches_person_region(ng["bbox"], head_box, expanded_head_box)
+                for ng in no_goggles
+            )
+            has_goggles = any(
+                matches_person_region(g["bbox"], head_box, expanded_head_box)
+                for g in goggles
+            )
+            if has_no_goggles or not has_goggles:
+                violations.append({
+                    "type": "NO_GOGGLES",
+                    "person_index": person_idx,
+                    "person_bbox": [px1, py1, px2, py2],
+                    "person_confidence": person["confidence"],
+                    "reason": "explicit_no_goggle" if has_no_goggles else "missing_goggles_in_head_region",
+                })
+
+        if require_gloves:
+            has_no_gloves = any(
+                matches_person_region(ngl["bbox"], person_box, expanded_person_box)
+                for ngl in no_gloves
+            )
+            has_gloves = any(
+                matches_person_region(gl["bbox"], hands_box, expanded_hands_box)
+                for gl in gloves
+            )
+            if has_no_gloves or not has_gloves:
+                violations.append({
+                    "type": "NO_GLOVES",
+                    "person_index": person_idx,
+                    "person_bbox": [px1, py1, px2, py2],
+                    "person_confidence": person["confidence"],
+                    "reason": "explicit_no_gloves" if has_no_gloves else "missing_gloves_in_hands_region",
+                })
+
+        if require_boots:
+            has_no_boots = any(
+                matches_person_region(nb["bbox"], feet_box, expanded_feet_box)
+                for nb in no_boots
+            )
+            has_boots = any(
+                matches_person_region(b["bbox"], feet_box, expanded_feet_box)
+                for b in boots
+            )
+            if has_no_boots or not has_boots:
+                violations.append({
+                    "type": "NO_BOOTS",
+                    "person_index": person_idx,
+                    "person_bbox": [px1, py1, px2, py2],
+                    "person_confidence": person["confidence"],
+                    "reason": "explicit_no_boots" if has_no_boots else "missing_boots_in_feet_region",
                 })
 
     return violations
@@ -488,6 +578,9 @@ class VideoStreamer:
         self.cooldown_seconds: float = ALERT_COOLDOWN_SECONDS
         self.require_helmet: bool = True
         self.require_vest: bool = True
+        self.require_goggles: bool = False
+        self.require_gloves: bool = False
+        self.require_boots: bool = False
         self.enable_red_zone: bool = True
         self.red_zone_polygon: list[list[float]] = []
         self.enable_machinery_proxy: bool = True
@@ -517,6 +610,9 @@ class VideoStreamer:
             "cooldown_seconds": round(self.cooldown_seconds, 1),
             "require_helmet": self.require_helmet,
             "require_vest": self.require_vest,
+            "require_goggles": self.require_goggles,
+            "require_gloves": self.require_gloves,
+            "require_boots": self.require_boots,
             "enable_red_zone": self.enable_red_zone,
             "enable_machinery_proxy": self.enable_machinery_proxy,
             "machinery_proximity_px": int(self.machinery_proximity_px),
@@ -535,6 +631,12 @@ class VideoStreamer:
             self.require_helmet = bool(payload["require_helmet"])
         if "require_vest" in payload:
             self.require_vest = bool(payload["require_vest"])
+        if "require_goggles" in payload:
+            self.require_goggles = bool(payload["require_goggles"])
+        if "require_gloves" in payload:
+            self.require_gloves = bool(payload["require_gloves"])
+        if "require_boots" in payload:
+            self.require_boots = bool(payload["require_boots"])
         if "enable_red_zone" in payload:
             self.enable_red_zone = bool(payload["enable_red_zone"])
         if "enable_machinery_proxy" in payload:
@@ -552,9 +654,10 @@ class VideoStreamer:
             f"[CFG] Updated rules: conf={current['confidence_threshold']:.2f}, "
             f"cooldown={current['cooldown_seconds']:.1f}s, "
             f"helmet={current['require_helmet']}, vest={current['require_vest']}, "
-            f"red_zone={current['enable_red_zone']}, machinery={current['enable_machinery_proxy']} "
-            f"({current['machinery_proximity_px']}px), pdpl_blur={current['privacy_blur']}, "
-            f"debug_cls={current['show_debug_classes']}"
+            f"goggles={current['require_goggles']}, gloves={current['require_gloves']}, "
+            f"boots={current['require_boots']}, red_zone={current['enable_red_zone']}, "
+            f"machinery={current['enable_machinery_proxy']} ({current['machinery_proximity_px']}px), "
+            f"pdpl_blur={current['privacy_blur']}, debug_cls={current['show_debug_classes']}"
         )
         return current
 
@@ -888,12 +991,20 @@ class VideoStreamer:
                 font_scale=0.50,
             )
 
-        # 2. Core PPE (helmet, vest) and optional debug classes
+        # 2. Core PPE (helmet, vest), enabled secondary PPE (goggles, gloves, boots), and optional debug classes
+        visible_classes = set(CORE_VISIBLE_CLASSES)
+        if self.require_goggles:
+            visible_classes.add("goggles")
+        if self.require_gloves:
+            visible_classes.add("gloves")
+        if self.require_boots:
+            visible_classes.add("boots")
+
         for det in detections:
             cls_name = det["class"]
             if cls_name == "Person":
                 continue
-            if not self.show_debug_classes and cls_name not in CORE_VISIBLE_CLASSES:
+            if not self.show_debug_classes and cls_name not in visible_classes:
                 continue
 
             x1, y1, x2, y2 = det["bbox"]
@@ -903,6 +1014,15 @@ class VideoStreamer:
             elif cls_name == "vest":
                 accent = BGR_PPE_BLUE
                 tag = f"VEST {det['confidence']:.0%}"
+            elif cls_name == "goggles":
+                accent = BGR_PPE_VIOLET
+                tag = f"GOGGLES {det['confidence']:.0%}"
+            elif cls_name == "gloves":
+                accent = BGR_PPE_TEAL
+                tag = f"GLOVES {det['confidence']:.0%}"
+            elif cls_name == "boots":
+                accent = BGR_PPE_INDIGO
+                tag = f"BOOTS {det['confidence']:.0%}"
             else:
                 accent = BGR_DEBUG_SLATE
                 tag = f"{cls_name.upper()} {det['confidence']:.0%}"
@@ -1280,6 +1400,24 @@ class VideoStreamer:
                                     "analytics": analytics,
                                 })
                             )
+                    elif cmd == "acknowledge_all_violations":
+                        updated_count = await asyncio.to_thread(db.acknowledge_all_violations)
+                        analytics = await asyncio.to_thread(db.get_violation_analytics)
+                        self.total_violations_logged = analytics["total"]
+                        self.unacknowledged_violations = analytics["unacknowledged"]
+                        print(f"[AUDIT] Bulk acknowledged {updated_count} pending violation(s)")
+                        await self._broadcast(
+                            json.dumps({
+                                "type": "all_violations_acknowledged",
+                                "updated_count": updated_count,
+                                "total_count": analytics["total"],
+                                "unacknowledged_count": analytics["unacknowledged"],
+                                "analytics": analytics,
+                            })
+                        )
+                        filter_type = str(data.get("filter_type", "ALL"))
+                        limit = int(data.get("limit", 100))
+                        await self._send_violations_history(websocket, limit=limit, filter_type=filter_type)
                     elif cmd == "export_csv":
                         export_res = await asyncio.to_thread(db.export_violations_csv)
                         print(f"[CSV] Exported {export_res['row_count']} rows -> {export_res['filepath']}")
@@ -1423,6 +1561,9 @@ class VideoStreamer:
                     detections,
                     require_helmet=self.require_helmet,
                     require_vest=self.require_vest,
+                    require_goggles=self.require_goggles,
+                    require_gloves=self.require_gloves,
+                    require_boots=self.require_boots,
                 )
                 red_zone_violations = evaluate_red_zone_and_machinery(
                     detections=detections,

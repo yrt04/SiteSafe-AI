@@ -1,6 +1,14 @@
 export type ActiveView = 'monitor' | 'audit' | 'settings';
 
-export type AuditFilter = 'ALL' | 'NO_HELMET' | 'NO_VEST' | 'RED_ZONE_BREACH' | 'UNACKNOWLEDGED';
+export type AuditFilter =
+  | 'ALL'
+  | 'NO_HELMET'
+  | 'NO_VEST'
+  | 'RED_ZONE_BREACH'
+  | 'NO_GOGGLES'
+  | 'NO_GLOVES'
+  | 'NO_BOOTS'
+  | 'UNACKNOWLEDGED';
 
 export type SourceType = 'webcam' | 'video';
 
@@ -25,6 +33,9 @@ export interface AuditAnalytics {
     NO_HELMET: number;
     NO_VEST: number;
     RED_ZONE_BREACH: number;
+    NO_GOGGLES: number;
+    NO_GLOVES: number;
+    NO_BOOTS: number;
     [key: string]: number;
   };
 }
@@ -34,6 +45,9 @@ export interface DetectionSettings {
   cooldown_seconds: number;
   require_helmet: boolean;
   require_vest: boolean;
+  require_goggles: boolean;
+  require_gloves: boolean;
+  require_boots: boolean;
   enable_red_zone: boolean;
   enable_machinery_proxy: boolean;
   machinery_proximity_px: number;
