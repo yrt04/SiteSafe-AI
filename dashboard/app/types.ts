@@ -17,6 +17,18 @@ export interface ViolationRecord {
   snapshot_b64?: string;
 }
 
+export interface AuditAnalytics {
+  total: number;
+  acknowledged: number;
+  unacknowledged: number;
+  by_type: {
+    NO_HELMET: number;
+    NO_VEST: number;
+    RED_ZONE_BREACH: number;
+    [key: string]: number;
+  };
+}
+
 export interface DetectionSettings {
   confidence_threshold: number;
   cooldown_seconds: number;
@@ -25,4 +37,6 @@ export interface DetectionSettings {
   enable_red_zone: boolean;
   enable_machinery_proxy: boolean;
   machinery_proximity_px: number;
+  privacy_blur: boolean;
+  show_debug_classes: boolean;
 }

@@ -17,15 +17,18 @@ interface VideoFeedProps {
   activeViolationCount: number;
   frameSrc: string | null;
   audioEnabled: boolean;
+  privacyBlur: boolean;
   sourceType: SourceType;
   sourcePath: string;
   availableVideos: string[];
+  cameraError: string | null;
   redZonePolygon: number[][];
   enableRedZone: boolean;
   onToggleFeed: () => void;
   onSnapshot: () => void;
   onToggleRecording: () => void;
   onToggleAudio: () => void;
+  onTogglePrivacyBlur: () => void;
   onSetSource: (sourceType: SourceType, path: string) => void;
   onRefreshVideos: () => void;
   onSetRedZone: (points: number[][]) => void;
@@ -51,15 +54,18 @@ export default function VideoFeed({
   activeViolationCount,
   frameSrc,
   audioEnabled,
+  privacyBlur,
   sourceType,
   sourcePath,
   availableVideos,
+  cameraError,
   redZonePolygon,
   enableRedZone,
   onToggleFeed,
   onSnapshot,
   onToggleRecording,
   onToggleAudio,
+  onTogglePrivacyBlur,
   onSetSource,
   onRefreshVideos,
   onSetRedZone,
@@ -75,7 +81,7 @@ export default function VideoFeed({
   const [customVideoPath, setCustomVideoPath] = useState<string>('');
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  const frameLockRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setVideoTab(sourceType);
@@ -117,10 +123,12 @@ export default function VideoFeed({
     }
   };
 
+  // Measure strictly against the locked 16:9 inner stage (.video-frame-lock), which bounds both
+  // the 1280x720 <img> and the <svg> 1:1 in normal and fullscreen modes without stretching.
   const getNormalizedCoords = (e: React.MouseEvent<SVGSVGElement>): [number, number] | null => {
-    const el = stageRef.current;
-    if (!el) return null;
-    const rect = el.getBoundingClientRect();
+    const targetEl = frameLockRef.current;
+    if (!targetEl) return null;
+    const rect = targetEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
@@ -235,7 +243,6 @@ export default function VideoFeed({
         ? 'recording'
         : 'live';
 
-  // Render SVG preview during interactive drawing or while standby with an armed zone.
   const displayedPolygon = isDrawingZone
     ? draftPoints
     : !isStreaming && enableRedZone
@@ -243,7 +250,7 @@ export default function VideoFeed({
       : [];
 
   const svgPointsAttr = displayedPolygon
-    .map(([x, y]) => `${(x * 1000).toFixed(1)},${(y * 562.5).toFixed(1)}`)
+    .map(([x, y]) => `${(x * 1280).toFixed(1)},${(y * 720).toFixed(1)}`)
     .join(' ');
 
   const displayTitle =
@@ -263,6 +270,16 @@ export default function VideoFeed({
         </div>
 
         <div className="camera-hud-right">
+          {privacyBlur && (
+            <span className="hud-pill pdpl">PDPL PRIVACY BLUR</span>
+          )}
+          {redZonePolygon.length >= 3 && (
+            <span className={`hud-pill ${enableRedZone ? 'redzone-active' : 'idle'}`}>
+              {enableRedZone
+                ? `Red Zone Active (${redZonePolygon.length} pts)`
+                : `Red Zone Paused (${redZonePolygon.length} pts)`}
+            </span>
+          )}
           {isStreaming && machineryCount > 0 && (
             <span className="hud-pill warn">
               {machineryCount} MACHINERY
@@ -353,93 +370,119 @@ export default function VideoFeed({
         )}
       </div>
 
-      <div className={`video-stage ${isDrawingZone ? 'drawing-cursor' : ''}`} ref={stageRef}>
-        {frameSrc && isStreaming && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={frameSrc} alt={`${displayTitle} annotated feed`} className="video-frame-img" />
-        )}
+      <div className={`video-stage ${isDrawingZone ? 'drawing-cursor' : ''}`}>
+        <div className="video-frame-lock" ref={frameLockRef}>
+          {frameSrc && isStreaming && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={frameSrc}
+              alt={`${displayTitle} annotated feed`}
+              className="video-frame-img"
+            />
+          )}
 
-        {connected && !isStreaming && !isDrawingZone && (
-          <div className="stage-placeholder">
-            <div className="placeholder-title">
-              {sourceType === 'video' ? 'Demo Video Ready' : 'Camera Feed on Standby'}
+          {connected && !isStreaming && !isDrawingZone && (
+            <div className="stage-placeholder">
+              {cameraError ? (
+                <>
+                  <div className="outage-pill">CAMERA OFFLINE</div>
+                  <div className="placeholder-title">Capture Source Unavailable</div>
+                  <p className="placeholder-sub">{cameraError}</p>
+                  <div className="placeholder-actions">
+                    <button type="button" className="btn-primary-lg" onClick={onToggleFeed}>
+                      Retry {sourceType === 'video' ? 'Video Stream' : 'Camera Feed'}
+                    </button>
+                    {sourceType === 'webcam' && availableVideos.length > 0 && (
+                      <button type="button" className="ctrl-btn" onClick={handleSelectDemoTab}>
+                        Switch to Demo Video
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="placeholder-title">
+                    {sourceType === 'video' ? 'Demo Video Ready' : 'Camera Feed on Standby'}
+                  </div>
+                  <p className="placeholder-sub">
+                    Start the stream to run YOLOv11n PPE compliance, Red Zone polygon checks, and COCO machinery proximity detection.
+                  </p>
+                  <button type="button" className="btn-primary-lg" onClick={onToggleFeed}>
+                    Start {sourceType === 'video' ? 'Video Stream' : 'Camera Feed'}
+                  </button>
+                </>
+              )}
             </div>
-            <p className="placeholder-sub">
-              Start the stream to run YOLOv11n PPE compliance, Red Zone polygon checks, and COCO machinery proximity detection.
-            </p>
-            <button type="button" className="btn-primary-lg" onClick={onToggleFeed}>
-              Start {sourceType === 'video' ? 'Video Stream' : 'Camera Feed'}
-            </button>
-          </div>
-        )}
+          )}
 
-        {!connected && (
-          <div className="stage-placeholder">
-            <div className="connecting-spinner" />
-            <div className="placeholder-title">Waiting for Inference Server</div>
-            <p className="placeholder-sub">Connecting to ws://localhost:8765...</p>
-          </div>
-        )}
+          {!connected && (
+            <div className="stage-placeholder">
+              <div className="connecting-spinner" />
+              <div className="placeholder-title">Waiting for Inference Server</div>
+              <p className="placeholder-sub">Connecting to ws://localhost:8765...</p>
+            </div>
+          )}
 
-        {(isDrawingZone || displayedPolygon.length >= 3) && (
-          <svg
-            className={`redzone-svg-layer ${isDrawingZone ? 'interactive' : ''}`}
-            viewBox="0 0 1000 562.5"
-            preserveAspectRatio="none"
-            onClick={handleStageClick}
-            onDoubleClick={handleStageDoubleClick}
-            onMouseMove={handleStageMouseMove}
-          >
-            {displayedPolygon.length >= 3 && (
-              <polygon
-                points={svgPointsAttr}
-                fill="rgba(239, 68, 68, 0.22)"
-                stroke="#ef4444"
-                strokeWidth="3"
-              />
-            )}
-            {isDrawingZone && displayedPolygon.length > 0 && displayedPolygon.length < 3 && (
-              <polyline
-                points={svgPointsAttr}
-                fill="none"
-                stroke="#ef4444"
-                strokeWidth="3"
-              />
-            )}
-            {isDrawingZone && displayedPolygon.length > 0 && cursorPt && (
-              <line
-                x1={displayedPolygon[displayedPolygon.length - 1][0] * 1000}
-                y1={displayedPolygon[displayedPolygon.length - 1][1] * 562.5}
-                x2={cursorPt[0] * 1000}
-                y2={cursorPt[1] * 562.5}
-                stroke="#f59e0b"
-                strokeWidth="2"
-                strokeDasharray="6 4"
-              />
-            )}
-            {displayedPolygon.map(([nx, ny], idx) => (
-              <circle
-                key={idx}
-                cx={nx * 1000}
-                cy={ny * 562.5}
-                r="6"
-                fill="#f59e0b"
-                stroke="#0b0f17"
-                strokeWidth="2"
-              />
-            ))}
-          </svg>
-        )}
+          {(isDrawingZone || displayedPolygon.length >= 3) && (
+            <svg
+              className={`redzone-svg-layer ${isDrawingZone ? 'interactive' : ''}`}
+              viewBox="0 0 1280 720"
+              preserveAspectRatio="none"
+              onClick={handleStageClick}
+              onDoubleClick={handleStageDoubleClick}
+              onMouseMove={handleStageMouseMove}
+            >
+              {displayedPolygon.length >= 3 && (
+                <polygon
+                  points={svgPointsAttr}
+                  fill="rgba(239, 68, 68, 0.22)"
+                  stroke="#ef4444"
+                  strokeWidth="3"
+                />
+              )}
+              {isDrawingZone && displayedPolygon.length > 0 && displayedPolygon.length < 3 && (
+                <polyline
+                  points={svgPointsAttr}
+                  fill="none"
+                  stroke="#ef4444"
+                  strokeWidth="3"
+                />
+              )}
+              {isDrawingZone && displayedPolygon.length > 0 && cursorPt && (
+                <line
+                  x1={displayedPolygon[displayedPolygon.length - 1][0] * 1280}
+                  y1={displayedPolygon[displayedPolygon.length - 1][1] * 720}
+                  x2={cursorPt[0] * 1280}
+                  y2={cursorPt[1] * 720}
+                  stroke="#f59e0b"
+                  strokeWidth="2.5"
+                  strokeDasharray="8 5"
+                />
+              )}
+              {displayedPolygon.map(([nx, ny], idx) => (
+                <circle
+                  key={idx}
+                  cx={nx * 1280}
+                  cy={ny * 720}
+                  r="6.5"
+                  fill="#f59e0b"
+                  stroke="#0b0f17"
+                  strokeWidth="2"
+                />
+              ))}
+            </svg>
+          )}
 
-        {isDrawingZone && (
-          <div className="draw-zone-banner">
-            RED ZONE EDITOR: Click stage to place polygon vertices ({draftPoints.length} placed, min 3) &middot; Double-click or click Finish Zone to lock
-          </div>
-        )}
+          {isDrawingZone && (
+            <div className="draw-zone-banner">
+              RED ZONE EDITOR: Click video to place polygon vertices ({draftPoints.length} placed, min 3) &middot; Double-click or click Finish Zone to lock
+            </div>
+          )}
 
-        {isStreaming && liveFps > 0 && (
-          <div className="stage-fps-overlay">{liveFps.toFixed(1)} FPS</div>
-        )}
+          {isStreaming && liveFps > 0 && (
+            <div className="stage-fps-overlay">{liveFps.toFixed(1)} FPS</div>
+          )}
+        </div>
       </div>
 
       <div className="video-control-bar">
@@ -501,6 +544,16 @@ export default function VideoFeed({
         </div>
 
         <div className="control-group">
+          <button
+            type="button"
+            className={`ctrl-btn ${privacyBlur ? 'privacy-on' : ''}`}
+            disabled={!connected}
+            onClick={onTogglePrivacyBlur}
+            title="Anonymize worker faces via post-inference Gaussian blur (Saudi PDPL compliance)"
+          >
+            {privacyBlur ? 'PDPL Blur: ON' : 'PDPL Blur: OFF'}
+          </button>
+
           <button
             type="button"
             className={`ctrl-btn ${audioEnabled ? 'audio-on' : ''}`}

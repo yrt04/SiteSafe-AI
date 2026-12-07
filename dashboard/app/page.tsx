@@ -8,7 +8,7 @@ import AlertsList from './components/AlertsList';
 import AuditLogView from './components/AuditLogView';
 import SettingsView from './components/SettingsView';
 import SnapshotModal from './components/SnapshotModal';
-import { ActiveView, AuditFilter, DetectionSettings, SourceType, ViolationRecord } from './types';
+import { ActiveView, AuditAnalytics, AuditFilter, DetectionSettings, SourceType, ViolationRecord } from './types';
 
 const WS_URL = 'ws://localhost:8765';
 const RECONNECT_DELAY_MS = 3000;
@@ -22,6 +22,19 @@ const INITIAL_SETTINGS: DetectionSettings = {
   enable_red_zone: true,
   enable_machinery_proxy: true,
   machinery_proximity_px: 60,
+  privacy_blur: false,
+  show_debug_classes: false,
+};
+
+const INITIAL_ANALYTICS: AuditAnalytics = {
+  total: 0,
+  acknowledged: 0,
+  unacknowledged: 0,
+  by_type: {
+    NO_HELMET: 0,
+    NO_VEST: 0,
+    RED_ZONE_BREACH: 0,
+  },
 };
 
 export default function Dashboard() {
@@ -39,6 +52,7 @@ export default function Dashboard() {
   const [sourcePath, setSourcePath] = useState<string>('');
   const [availableVideos, setAvailableVideos] = useState<string[]>([]);
   const [redZonePolygon, setRedZonePolygon] = useState<number[][]>([]);
+  const [cameraError, setCameraError] = useState<string | null>(null);
 
   const [activeWorkers, setActiveWorkers] = useState(0);
   const [compliantWorkers, setCompliantWorkers] = useState(0);
@@ -48,6 +62,7 @@ export default function Dashboard() {
 
   const [recentViolations, setRecentViolations] = useState<ViolationRecord[]>([]);
   const [auditRecords, setAuditRecords] = useState<ViolationRecord[]>([]);
+  const [auditAnalytics, setAuditAnalytics] = useState<AuditAnalytics>(INITIAL_ANALYTICS);
   const [auditFilter, setAuditFilter] = useState<AuditFilter>('ALL');
   const [totalViolationsLogged, setTotalViolationsLogged] = useState(0);
   const [unacknowledgedCount, setUnacknowledgedCount] = useState(0);
@@ -157,6 +172,19 @@ export default function Dashboard() {
       if (f === 'RED_ZONE_BREACH' && record.violation_type !== 'RED_ZONE_BREACH') return prev;
       return [record, ...prev.filter((r) => r.id !== dbId)];
     });
+    if (msg.analytics && typeof msg.analytics === 'object') {
+      setAuditAnalytics(msg.analytics as AuditAnalytics);
+    } else {
+      setAuditAnalytics((prev) => ({
+        total: prev.total + 1,
+        acknowledged: prev.acknowledged,
+        unacknowledged: prev.unacknowledged + 1,
+        by_type: {
+          ...prev.by_type,
+          [record.violation_type]: (prev.by_type[record.violation_type] || 0) + 1,
+        },
+      }));
+    }
     setTotalViolationsLogged((prev) => prev + 1);
     setUnacknowledgedCount((prev) => prev + 1);
     playViolationAlarm();
@@ -190,8 +218,21 @@ export default function Dashboard() {
         if (msg.type === 'pong' && typeof msg.client_ts === 'number') {
           const rtt = Math.max(1, Math.round(performance.now() - msg.client_ts));
           setWsLatencyMs(rtt);
+        } else if (msg.type === 'camera_offline') {
+          const errText = String(msg.message || 'Camera offline or unavailable.');
+          setIsStreaming(false);
+          setIsRecording(false);
+          setFrameSrc(null);
+          setLiveFps(0);
+          setCameraError(errText);
+          showTransientBanner(errText);
         } else if (msg.type === 'feed_status') {
           setIsStreaming(Boolean(msg.streaming));
+          if (msg.streaming) {
+            setCameraError(null);
+          } else if (typeof msg.camera_error === 'string' && msg.camera_error) {
+            setCameraError(msg.camera_error);
+          }
           if (typeof msg.is_recording === 'boolean') {
             setIsRecording(msg.is_recording);
           }
@@ -211,6 +252,12 @@ export default function Dashboard() {
             showTransientBanner(String(msg.message));
           }
         } else if (msg.type === 'source_status') {
+          if (msg.success === false && msg.message) {
+            setCameraError(String(msg.message));
+            showTransientBanner(String(msg.message));
+          } else if (msg.success) {
+            setCameraError(null);
+          }
           if (msg.source_type === 'webcam' || msg.source_type === 'video') {
             setSourceType(msg.source_type);
           }
@@ -236,6 +283,7 @@ export default function Dashboard() {
         } else if (msg.type === 'frame') {
           setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
           setIsStreaming(true);
+          setCameraError(null);
           setLiveFps(Number(msg.fps ?? 0));
           setIsRecording(Boolean(msg.is_recording));
           if (typeof msg.recording_seconds === 'number') {
@@ -276,6 +324,9 @@ export default function Dashboard() {
           if (typeof msg.unacknowledged_count === 'number') {
             setUnacknowledgedCount(msg.unacknowledged_count);
           }
+          if (msg.analytics && typeof msg.analytics === 'object') {
+            setAuditAnalytics(msg.analytics as AuditAnalytics);
+          }
         } else if (msg.type === 'violation_acknowledged') {
           const ackId = Number(msg.id);
           setRecentViolations((prev) =>
@@ -295,6 +346,9 @@ export default function Dashboard() {
           }
           if (typeof msg.unacknowledged_count === 'number') {
             setUnacknowledgedCount(msg.unacknowledged_count);
+          }
+          if (msg.analytics && typeof msg.analytics === 'object') {
+            setAuditAnalytics(msg.analytics as AuditAnalytics);
           }
           showTransientBanner(`Violation #${ackId} marked acknowledged`);
         } else if (msg.type === 'recording_status') {
@@ -415,6 +469,14 @@ export default function Dashboard() {
     }
   };
 
+  const handleTogglePrivacyBlur = () => {
+    const nextBlur = !serverSettings.privacy_blur;
+    sendJson({
+      type: 'update_settings',
+      privacy_blur: nextBlur,
+    });
+  };
+
   const handleSetSource = (nextType: SourceType, path: string) => {
     sendJson({ type: 'set_source', source_type: nextType, path });
   };
@@ -454,6 +516,8 @@ export default function Dashboard() {
       enable_red_zone: next.enable_red_zone,
       enable_machinery_proxy: next.enable_machinery_proxy,
       machinery_proximity_px: next.machinery_proximity_px,
+      privacy_blur: next.privacy_blur,
+      show_debug_classes: next.show_debug_classes,
     });
   };
 
@@ -594,15 +658,18 @@ export default function Dashboard() {
                 activeViolationCount={activeViolationCount}
                 frameSrc={frameSrc}
                 audioEnabled={audioEnabled}
+                privacyBlur={serverSettings.privacy_blur}
                 sourceType={sourceType}
                 sourcePath={sourcePath}
                 availableVideos={availableVideos}
+                cameraError={cameraError}
                 redZonePolygon={redZonePolygon}
                 enableRedZone={serverSettings.enable_red_zone}
                 onToggleFeed={handleToggleFeed}
                 onSnapshot={handleSnapshot}
                 onToggleRecording={handleToggleRecording}
                 onToggleAudio={handleToggleAudio}
+                onTogglePrivacyBlur={handleTogglePrivacyBlur}
                 onSetSource={handleSetSource}
                 onRefreshVideos={handleRefreshVideos}
                 onSetRedZone={handleSetRedZone}
@@ -621,6 +688,7 @@ export default function Dashboard() {
         {activeView === 'audit' && (
           <AuditLogView
             records={auditRecords}
+            analytics={auditAnalytics}
             totalCount={totalViolationsLogged}
             unacknowledgedCount={unacknowledgedCount}
             activeFilter={auditFilter}

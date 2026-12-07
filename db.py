@@ -116,6 +116,43 @@ def get_violation_counts(db_path: Path | None = None) -> dict[str, int]:
         }
 
 
+def get_violation_analytics(db_path: Path | None = None) -> dict:
+    """Return full-table violation type breakdown and triage status counts."""
+    with _db_lock, closing(_connect(db_path)) as conn:
+        totals_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_count,
+                COALESCE(SUM(CASE WHEN acknowledged = 1 THEN 1 ELSE 0 END), 0) AS ack_count,
+                COALESCE(SUM(CASE WHEN acknowledged = 0 THEN 1 ELSE 0 END), 0) AS unack_count
+            FROM violations
+            """
+        ).fetchone()
+        type_rows = conn.execute(
+            """
+            SELECT violation_type, COUNT(*) AS cnt
+            FROM violations
+            GROUP BY violation_type
+            """
+        ).fetchall()
+
+    by_type = {
+        "NO_HELMET": 0,
+        "NO_VEST": 0,
+        "RED_ZONE_BREACH": 0,
+    }
+    for r in type_rows:
+        vtype = str(r["violation_type"])
+        by_type[vtype] = int(r["cnt"])
+
+    return {
+        "total": int(totals_row["total_count"]) if totals_row else 0,
+        "acknowledged": int(totals_row["ack_count"]) if totals_row else 0,
+        "unacknowledged": int(totals_row["unack_count"]) if totals_row else 0,
+        "by_type": by_type,
+    }
+
+
 def get_violations(
     limit: int = 50,
     filter_type: str = "ALL",

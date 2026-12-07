@@ -18,6 +18,8 @@ const DEFAULT_SETTINGS: DetectionSettings = {
   enable_red_zone: true,
   enable_machinery_proxy: true,
   machinery_proximity_px: 60,
+  privacy_blur: false,
+  show_debug_classes: false,
 };
 
 export default function SettingsView({
@@ -39,7 +41,9 @@ export default function SettingsView({
     draft.require_vest !== serverSettings.require_vest ||
     draft.enable_red_zone !== serverSettings.enable_red_zone ||
     draft.enable_machinery_proxy !== serverSettings.enable_machinery_proxy ||
-    draft.machinery_proximity_px !== serverSettings.machinery_proximity_px;
+    draft.machinery_proximity_px !== serverSettings.machinery_proximity_px ||
+    draft.privacy_blur !== serverSettings.privacy_blur ||
+    draft.show_debug_classes !== serverSettings.show_debug_classes;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,7 +60,7 @@ export default function SettingsView({
       <form className="settings-card" onSubmit={handleSubmit}>
         <div className="settings-card-header">
           <div>
-            <h2 className="panel-title">Live Detection, Red Zone &amp; Machinery Parameters</h2>
+            <h2 className="panel-title">Live Detection, Privacy &amp; Hazard Parameters</h2>
             <p className="panel-subtitle">
               Updates apply immediately to the active inference pipeline without restarting the server.
             </p>
@@ -164,7 +168,7 @@ export default function SettingsView({
           <div className="setting-info">
             <span className="setting-label">Enable Red Zone Polygon (RED_ZONE_BREACH)</span>
             <p className="setting-desc">
-              Overlay interactive restricted polygon ROI and flag workers whose bottom-center footpoint steps inside via cv2.pointPolygonTest.
+              Overlay interactive restricted polygon ROI and flag workers on footpoint entry, torso-center entry, or &ge;15% bounding-box overlap.
             </p>
           </div>
           <button
@@ -225,6 +229,46 @@ export default function SettingsView({
             />
             <span className="slider-readout">{draft.machinery_proximity_px} px</span>
           </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-label">Saudi PDPL Worker Face Blur</span>
+            <p className="setting-desc">
+              Apply post-inference Gaussian anonymization to each worker&apos;s face region (10% &ndash; 35% height, 25% &ndash; 75% width) on live streams and saved evidence snapshots without affecting PPE accuracy.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.privacy_blur}
+            className={`toggle-switch ${draft.privacy_blur ? 'on' : 'off'}`}
+            onClick={() => setDraft((prev) => ({ ...prev, privacy_blur: !prev.privacy_blur }))}
+          >
+            <span className="toggle-knob" />
+            <span className="toggle-text">{draft.privacy_blur ? 'ENABLED' : 'DISABLED'}</span>
+          </button>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-info">
+            <span className="setting-label">Show All 11 Raw Classes (Debug Overlay)</span>
+            <p className="setting-desc">
+              When disabled (default), suppress auxiliary classes (none, no_goggle, no_gloves, no_boots) so only workers, core PPE (helmet, vest), machinery, and active violations render.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.show_debug_classes}
+            className={`toggle-switch ${draft.show_debug_classes ? 'on' : 'off'}`}
+            onClick={() =>
+              setDraft((prev) => ({ ...prev, show_debug_classes: !prev.show_debug_classes }))
+            }
+          >
+            <span className="toggle-knob" />
+            <span className="toggle-text">{draft.show_debug_classes ? 'ENABLED' : 'DISABLED'}</span>
+          </button>
         </div>
 
         <div className="settings-actions">

@@ -23,9 +23,9 @@ Autonomous computer vision and edge safety monitoring platform for industrial an
 3. **SQLite Incident Auditing & Cooldown Gating (`db.py`):**
    - Enforces a configurable per-violation cooldown (default `10.0s`), automatically saves high-resolution `q=95` JPEG evidence snapshots to `screenshots/`, logs structured records into `sitesafe_audit.db`, supports acknowledgement workflows (`acknowledged = 1`), and exports timestamped CSV audit reports to `exports/`.
 4. **3-View Industrial Command Center (`dashboard/`):**
-   - **Live Monitor:** Real-time KPI strip (`Site Status`, `Active Workers`, `Compliance Rate`, `Violations Logged`, `Stream Health`), hot-swappable **Video Source Switcher** (`Webcam` vs. looping `Demo Video` `.mp4`), interactive Red Zone polygon editor, Web Audio violation alarm toggle, AVI recording with `REC MM:SS` timer, and clickable Recent Violation cards.
-   - **Violation Audit Log:** Queries `sitesafe_audit.db` with filter pills (`ALL`, `NO_HELMET`, `NO_VEST`, `RED_ZONE_BREACH`, `UNACKNOWLEDGED`), full-resolution evidence modal preview, one-click acknowledgement, and instant CSV download.
-   - **Detection Rules & Settings:** Live sliders and switches for confidence threshold (`0.15`-`0.85`), alert cooldown (`3s`-`60s`), helmet/vest rules, Red Zone toggle, and machinery proximity margin (`20`-`150 px`) applied immediately without restarting the server.
+   - **Live Monitor:** Real-time KPI strip (`Site Status`, `Active Workers`, `Compliance Rate`, `Violations Logged`, `Stream Health`), clean corner-bracket overlays, live **Saudi PDPL Worker Face Blur** quick toggle, hot-swappable **Video Source Switcher** (`Webcam` vs. looping `Demo Video` `.mp4`) with graceful camera-outage recovery, interactive Red Zone polygon editor, Web Audio violation alarm toggle, AVI recording with `REC MM:SS` timer, and clickable Recent Violation cards.
+   - **Violation Audit Log:** 2-card Safety Analytics Summary Strip (`Violations by Hazard Type` and `Incident Triage Status`) above the `sitesafe_audit.db` incident table with filter pills (`ALL`, `NO_HELMET`, `NO_VEST`, `RED_ZONE_BREACH`, `UNACKNOWLEDGED`), full-resolution evidence modal preview, one-click acknowledgement, and instant CSV download.
+   - **Detection Rules & Settings:** Live sliders and switches for confidence threshold (`0.15`-`0.85`), alert cooldown (`3s`-`60s`), helmet/vest rules, Red Zone toggle, machinery proximity margin (`20`-`150 px`), PDPL face blur, and 11-class debug overlay toggle applied immediately without restarting the server.
 
 ## Repository Layout
 

@@ -31,6 +31,7 @@ COCO_PROXY_MODEL = "yolo11n.pt"
 COCO_MACHINERY_CLASSES = [5, 7]  # COCO bus (5) and truck (7) as heavy-machinery proxies
 MACHINERY_CONF_THRESHOLD = 0.35
 DEFAULT_MACHINERY_PROXIMITY_PX = 60
+RED_ZONE_OVERLAP_THRESHOLD = 0.15
 
 CONFIDENCE_THRESHOLD = 0.35
 IOU_THRESHOLD = 0.70
@@ -40,18 +41,28 @@ JPEG_QUALITY = 75
 MAX_FPS = 30
 FRAME_WIDTH = 1280
 FRAME_HEIGHT = 720
+FRAME_DROP_TIMEOUT_SECONDS = 3.0
 
 RECORDINGS_DIR = Path("recordings")
 SCREENSHOTS_DIR = Path("screenshots")
 DEMO_VIDEOS_DIR = Path("demo_videos")
 
-PALETTE = [
-    (255, 56, 56), (56, 255, 56), (56, 56, 255), (255, 157, 56),
-    (255, 56, 157), (56, 255, 157), (157, 56, 255), (157, 255, 56),
-    (56, 157, 255), (255, 255, 56), (255, 56, 255), (56, 255, 255),
-    (128, 128, 0), (128, 0, 128), (0, 128, 128), (128, 64, 0),
-    (64, 0, 128), (0, 128, 64), (255, 200, 100), (100, 200, 255),
-]
+# Enterprise overlay palette (BGR)
+BGR_SAFE_EMERALD = (129, 185, 16)    # #10b981 compliant Person
+BGR_DANGER_CRIMSON = (68, 68, 239)   # #ef4444 violating Person
+BGR_WARN_AMBER = (11, 158, 245)      # #f59e0b MACHINERY
+BGR_PPE_CYAN = (212, 182, 6)         # #06b6d4 helmet
+BGR_PPE_BLUE = (233, 165, 14)        # #0ea5e9 vest
+BGR_DEBUG_SLATE = (165, 140, 118)    # Auxiliary debug classes
+BGR_PILL_BG = (27, 20, 14)           # Solid dark slate label background
+BGR_PILL_BORDER = (68, 53, 40)
+
+CORE_VISIBLE_CLASSES = {"Person", "helmet", "vest"}
+SHORT_VIOLATION_TAGS = {
+    "NO_HELMET": "NO HELMET",
+    "NO_VEST": "NO VEST",
+    "RED_ZONE_BREACH": "RED ZONE",
+}
 
 VIOLATION_LABELS = {
     "NO_HELMET": "PPE Violation: Worker without safety helmet (NO_HELMET)",
@@ -178,6 +189,42 @@ def evaluate_ppe_compliance(
     return violations
 
 
+def _bbox_polygon_overlap_ratio(
+    bbox: list[float],
+    contour: np.ndarray,
+    frame_width: int,
+    frame_height: int,
+) -> float:
+    """Return fraction of Person bounding-box area overlapping the Red Zone polygon via local raster mask."""
+    x1, y1, x2, y2 = map(float, bbox)
+    box_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if box_area <= 0.0:
+        return 0.0
+
+    poly_min_x = float(np.min(contour[:, 0]))
+    poly_max_x = float(np.max(contour[:, 0]))
+    poly_min_y = float(np.min(contour[:, 1]))
+    poly_max_y = float(np.max(contour[:, 1]))
+
+    if x2 <= poly_min_x or x1 >= poly_max_x or y2 <= poly_min_y or y1 >= poly_max_y:
+        return 0.0
+
+    ix1 = max(0, int(math.floor(x1)))
+    iy1 = max(0, int(math.floor(y1)))
+    ix2 = min(frame_width, int(math.ceil(x2)))
+    iy2 = min(frame_height, int(math.ceil(y2)))
+    bw = ix2 - ix1
+    bh = iy2 - iy1
+    if bw <= 0 or bh <= 0:
+        return 0.0
+
+    local_mask = np.zeros((bh, bw), dtype=np.uint8)
+    shifted_pts = np.round(contour - np.array([[ix1, iy1]], dtype=np.float32)).astype(np.int32)
+    cv2.fillPoly(local_mask, [shifted_pts], 1)
+    overlap_px = float(cv2.countNonZero(local_mask))
+    return overlap_px / box_area
+
+
 def evaluate_red_zone_and_machinery(
     detections: list[dict],
     frame_width: int,
@@ -188,7 +235,7 @@ def evaluate_red_zone_and_machinery(
     enable_machinery_proxy: bool = True,
     machinery_proximity_px: int = DEFAULT_MACHINERY_PROXIMITY_PX,
 ) -> list[dict]:
-    """Flag RED_ZONE_BREACH when a worker's footpoint enters the Red Zone ROI or nears heavy machinery."""
+    """Flag RED_ZONE_BREACH via footpoint, torso center, >=15% bbox area overlap, or machinery proximity."""
     persons = [d for d in detections if d["class"] == "Person"]
     if not persons:
         return []
@@ -209,10 +256,26 @@ def evaluate_red_zone_and_machinery(
         px1, py1, px2, py2 = person["bbox"]
         foot_x = 0.5 * (float(px1) + float(px2))
         foot_y = float(py2)
+        center_x = foot_x
+        center_y = 0.5 * (float(py1) + float(py2))
 
         in_polygon = False
+        poly_trigger = ""
+        overlap_ratio = 0.0
         if contour is not None:
-            in_polygon = cv2.pointPolygonTest(contour, (foot_x, foot_y), False) >= 0.0
+            if cv2.pointPolygonTest(contour, (foot_x, foot_y), False) >= 0.0:
+                in_polygon = True
+                poly_trigger = "red_zone_footpoint_breach"
+            elif cv2.pointPolygonTest(contour, (center_x, center_y), False) >= 0.0:
+                in_polygon = True
+                poly_trigger = "red_zone_torso_center_breach"
+            else:
+                overlap_ratio = _bbox_polygon_overlap_ratio(
+                    [px1, py1, px2, py2], contour, frame_width, frame_height
+                )
+                if overlap_ratio >= RED_ZONE_OVERLAP_THRESHOLD:
+                    in_polygon = True
+                    poly_trigger = "red_zone_area_overlap_breach"
 
         near_machinery = False
         if active_machinery:
@@ -225,7 +288,7 @@ def evaluate_red_zone_and_machinery(
             if in_polygon and near_machinery:
                 reason = "polygon_and_machinery_proximity"
             elif in_polygon:
-                reason = "red_zone_polygon_breach"
+                reason = poly_trigger
             else:
                 reason = "machinery_proximity_breach"
 
@@ -235,6 +298,8 @@ def evaluate_red_zone_and_machinery(
                 "person_bbox": [px1, py1, px2, py2],
                 "person_confidence": person["confidence"],
                 "footpoint": [round(foot_x, 1), round(foot_y, 1)],
+                "torso_center": [round(center_x, 1), round(center_y, 1)],
+                "overlap_ratio": round(overlap_ratio, 3),
                 "reason": reason,
             })
 
@@ -274,14 +339,23 @@ class ThreadedCamera:
         self.lock = threading.Lock()
         self.frame = None
         self.ret = False
+        self.failed = False
+        self.consecutive_failures = 0
+        self.last_frame_ts = 0.0
         self.file_interval = 1.0 / max(1, fps)
 
     def start(self) -> bool:
         if self.is_file and not Path(str(self.source)).is_file():
             return False
 
-        self.cap = cv2.VideoCapture(self.source)
-        if not self.cap.isOpened():
+        try:
+            self.cap = cv2.VideoCapture(self.source)
+        except Exception:
+            self.cap = None
+            return False
+
+        if self.cap is None or not self.cap.isOpened():
+            self.release()
             return False
 
         if self.is_file:
@@ -297,23 +371,34 @@ class ThreadedCamera:
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
+        self.failed = False
+        self.consecutive_failures = 0
+        self.last_frame_ts = time.perf_counter()
         self.running = True
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
-        for _ in range(50):
-            if self.frame is not None:
+        for _ in range(75):
+            if self.frame is not None or self.failed:
                 break
             time.sleep(0.02)
-        return self.frame is not None or self.cap.isOpened()
+
+        if self.frame is None:
+            self.release()
+            return False
+        return True
 
     def isOpened(self) -> bool:
-        return self.cap is not None and self.cap.isOpened() and self.running
+        return self.cap is not None and self.cap.isOpened() and self.running and not self.failed
 
     def _worker(self):
         next_tick = time.perf_counter()
         while self.running and self.cap and self.cap.isOpened():
-            ret, frame = self.cap.read()
+            try:
+                ret, frame = self.cap.read()
+            except Exception:
+                ret, frame = False, None
+
             if not ret or frame is None:
                 if self.is_file:
                     # Loop local demo video seamlessly when reaching EOF.
@@ -323,17 +408,28 @@ class ThreadedCamera:
                         self.cap.release()
                         self.cap = cv2.VideoCapture(self.source)
                         ret, frame = self.cap.read()
+                    if not ret or frame is None:
+                        self.failed = True
+                        self.running = False
+                        break
                     next_tick = time.perf_counter()
                 else:
-                    time.sleep(0.002)
+                    self.consecutive_failures += 1
+                    if self.consecutive_failures >= 100:
+                        self.failed = True
+                        self.running = False
+                        break
+                    time.sleep(0.02)
                     continue
 
             if ret and frame is not None:
-                if self.is_file and (frame.shape[1], frame.shape[0]) != (self.width, self.height):
+                self.consecutive_failures = 0
+                if (frame.shape[1], frame.shape[0]) != (self.width, self.height):
                     frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
                 with self.lock:
                     self.frame = frame
                     self.ret = True
+                    self.last_frame_ts = time.perf_counter()
 
             if self.is_file:
                 next_tick += self.file_interval
@@ -350,11 +446,10 @@ class ThreadedCamera:
             return self.ret, self.frame.copy()
 
     def get(self, prop_id):
-        if self.is_file:
-            if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
-                return float(self.width)
-            if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
-                return float(self.height)
+        if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return float(self.width)
+        if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self.height)
         if self.cap:
             return self.cap.get(prop_id)
         return 0
@@ -388,7 +483,7 @@ class VideoStreamer:
         self.cam = None
         self.device = "cpu"
 
-        # Runtime-configurable detection, Red Zone, and machinery parameters
+        # Runtime-configurable detection, Red Zone, machinery, and privacy parameters
         self.confidence_threshold: float = CONFIDENCE_THRESHOLD
         self.cooldown_seconds: float = ALERT_COOLDOWN_SECONDS
         self.require_helmet: bool = True
@@ -397,6 +492,8 @@ class VideoStreamer:
         self.red_zone_polygon: list[list[float]] = []
         self.enable_machinery_proxy: bool = True
         self.machinery_proximity_px: int = DEFAULT_MACHINERY_PROXIMITY_PX
+        self.privacy_blur: bool = False
+        self.show_debug_classes: bool = False
 
         self.is_recording = False
         self.video_writer = None
@@ -423,6 +520,8 @@ class VideoStreamer:
             "enable_red_zone": self.enable_red_zone,
             "enable_machinery_proxy": self.enable_machinery_proxy,
             "machinery_proximity_px": int(self.machinery_proximity_px),
+            "privacy_blur": self.privacy_blur,
+            "show_debug_classes": self.show_debug_classes,
         }
 
     def update_settings(self, payload: dict) -> dict:
@@ -443,6 +542,10 @@ class VideoStreamer:
         if "machinery_proximity_px" in payload:
             val_px = int(round(float(payload["machinery_proximity_px"])))
             self.machinery_proximity_px = max(20, min(150, val_px))
+        if "privacy_blur" in payload:
+            self.privacy_blur = bool(payload["privacy_blur"])
+        if "show_debug_classes" in payload:
+            self.show_debug_classes = bool(payload["show_debug_classes"])
 
         current = self.get_settings()
         print(
@@ -450,7 +553,8 @@ class VideoStreamer:
             f"cooldown={current['cooldown_seconds']:.1f}s, "
             f"helmet={current['require_helmet']}, vest={current['require_vest']}, "
             f"red_zone={current['enable_red_zone']}, machinery={current['enable_machinery_proxy']} "
-            f"({current['machinery_proximity_px']}px)"
+            f"({current['machinery_proximity_px']}px), pdpl_blur={current['privacy_blur']}, "
+            f"debug_cls={current['show_debug_classes']}"
         )
         return current
 
@@ -516,13 +620,12 @@ class VideoStreamer:
 
         if was_streaming or norm_type == "video":
             self.capture_task = asyncio.create_task(self.capture_loop())
-            await asyncio.sleep(0.05)
 
         return {
             "type": "source_status",
             "success": True,
             **self.get_source_state(),
-            "streaming": self.capture_task is not None,
+            "streaming": self.streaming,
             "message": f"Active source: {self.source_path if norm_type == 'video' else 'Live Webcam'}",
         }
 
@@ -573,8 +676,107 @@ class VideoStreamer:
         h = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
         print(f"[INFO] Capture source initialized ({target}, {w}x{h})")
 
-    def _get_color(self, class_id: int) -> tuple:
-        return PALETTE[class_id % len(PALETTE)]
+    def _draw_corner_box(
+        self,
+        frame,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        color_bgr: tuple[int, int, int],
+        thickness: int = 2,
+    ) -> None:
+        """Render an enterprise corner-bracket bounding box with a subtle 1px perimeter guide."""
+        guide_color = (
+            max(20, int(color_bgr[0] * 0.42)),
+            max(20, int(color_bgr[1] * 0.42)),
+            max(20, int(color_bgr[2] * 0.42)),
+        )
+        cv2.rectangle(frame, (x1, y1), (x2, y2), guide_color, 1, cv2.LINE_AA)
+
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+        arm = max(8, min(26, int(min(bw, bh) * 0.22)))
+
+        # Top-left
+        cv2.line(frame, (x1, y1), (x1 + arm, y1), color_bgr, thickness, cv2.LINE_AA)
+        cv2.line(frame, (x1, y1), (x1, y1 + arm), color_bgr, thickness, cv2.LINE_AA)
+        # Top-right
+        cv2.line(frame, (x2, y1), (x2 - arm, y1), color_bgr, thickness, cv2.LINE_AA)
+        cv2.line(frame, (x2, y1), (x2, y1 + arm), color_bgr, thickness, cv2.LINE_AA)
+        # Bottom-left
+        cv2.line(frame, (x1, y2), (x1 + arm, y2), color_bgr, thickness, cv2.LINE_AA)
+        cv2.line(frame, (x1, y2), (x1, y2 - arm), color_bgr, thickness, cv2.LINE_AA)
+        # Bottom-right
+        cv2.line(frame, (x2, y2), (x2 - arm, y2), color_bgr, thickness, cv2.LINE_AA)
+        cv2.line(frame, (x2, y2), (x2, y2 - arm), color_bgr, thickness, cv2.LINE_AA)
+
+    def _draw_label_pill(
+        self,
+        frame,
+        text: str,
+        anchor_x: int,
+        anchor_y: int,
+        accent_bgr: tuple[int, int, int],
+        font_scale: float = 0.50,
+    ) -> None:
+        """Render a solid dark slate label pill with a left status accent bar and white text."""
+        h_frame, w_frame = frame.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (tw, th), baseline = cv2.getTextSize(text, font, font_scale, 1)
+        pad_x = 10
+        pad_y = 6
+        pill_w = tw + pad_x * 2 + 4
+        pill_h = th + baseline + pad_y * 2
+
+        px1 = max(4, min(w_frame - pill_w - 4, anchor_x))
+        py2 = anchor_y - 5
+        if py2 - pill_h < 4:
+            py1 = min(h_frame - pill_h - 4, max(4, anchor_y + 6))
+            py2 = py1 + pill_h
+        else:
+            py1 = py2 - pill_h
+
+        px2 = px1 + pill_w
+        cv2.rectangle(frame, (px1, py1), (px2, py2), BGR_PILL_BG, -1)
+        cv2.rectangle(frame, (px1, py1), (px2, py2), BGR_PILL_BORDER, 1, cv2.LINE_AA)
+        cv2.rectangle(frame, (px1, py1), (px1 + 4, py2), accent_bgr, -1)
+        cv2.putText(
+            frame,
+            text,
+            (px1 + 9, py2 - baseline - pad_y + 1),
+            font,
+            font_scale,
+            (248, 250, 252),
+            1,
+            cv2.LINE_AA,
+        )
+
+    def _apply_privacy_blur(self, frame, detections: list[dict]) -> None:
+        """Apply Saudi PDPL Gaussian face blur to the upper-head region of each detected Person."""
+        if not self.privacy_blur:
+            return
+
+        h_frame, w_frame = frame.shape[:2]
+        for det in detections:
+            if det["class"] != "Person":
+                continue
+            x1, y1, x2, y2 = det["bbox"]
+            pw = max(1, x2 - x1)
+            ph = max(1, y2 - y1)
+
+            fx1 = max(0, int(round(x1 + 0.25 * pw)))
+            fx2 = min(w_frame, int(round(x1 + 0.75 * pw)))
+            fy1 = max(0, int(round(y1 + 0.10 * ph)))
+            fy2 = min(h_frame, int(round(y1 + 0.35 * ph)))
+
+            rw = fx2 - fx1
+            rh = fy2 - fy1
+            if rw >= 4 and rh >= 4:
+                kx = max(23, int(rw // 2) | 1)
+                ky = max(23, int(rh // 2) | 1)
+                roi = frame[fy1:fy2, fx1:fx2]
+                frame[fy1:fy2, fx1:fx2] = cv2.GaussianBlur(roi, (kx, ky), 0)
 
     def _draw_red_zone_overlay(self, frame):
         """Render translucent red hazard polygon on the frame when active."""
@@ -587,33 +789,25 @@ class VideoStreamer:
             dtype=np.int32,
         )
         overlay = frame.copy()
-        hazard_bgr = (36, 36, 235)
-        cv2.fillPoly(overlay, [pts], hazard_bgr)
-        cv2.addWeighted(overlay, 0.22, frame, 0.78, 0, frame)
-        cv2.polylines(frame, [pts], isClosed=True, color=(48, 48, 255), thickness=2, lineType=cv2.LINE_AA)
+        cv2.fillPoly(overlay, [pts], BGR_DANGER_CRIMSON)
+        cv2.addWeighted(overlay, 0.18, frame, 0.82, 0, frame)
+        cv2.polylines(frame, [pts], isClosed=True, color=BGR_DANGER_CRIMSON, thickness=2, lineType=cv2.LINE_AA)
 
         for vx, vy in pts:
-            cv2.circle(frame, (int(vx), int(vy)), 4, (80, 200, 255), -1, cv2.LINE_AA)
+            cv2.circle(frame, (int(vx), int(vy)), 4, BGR_WARN_AMBER, -1, cv2.LINE_AA)
 
         anchor_idx = int(np.argmin(pts[:, 1]))
-        lx = max(6, min(w - 190, int(pts[anchor_idx, 0])))
-        ly = max(22, int(pts[anchor_idx, 1]) - 8)
-        tag = "RED ZONE"
-        (tw, th), baseline = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
-        cv2.rectangle(frame, (lx, ly - th - baseline - 4), (lx + tw + 8, ly), (36, 36, 235), -1)
-        cv2.putText(
+        self._draw_label_pill(
             frame,
-            tag,
-            (lx + 4, ly - baseline - 2),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
+            "RESTRICTED RED ZONE",
+            int(pts[anchor_idx, 0]),
+            int(pts[anchor_idx, 1]),
+            BGR_DANGER_CRIMSON,
+            font_scale=0.48,
         )
 
-    def _detect_and_draw_machinery(self, frame) -> list[dict]:
-        """Run secondary COCO bus/truck pass and draw amber MACHINERY boxes + proximity buffer."""
+    def _detect_machinery(self, frame) -> list[dict]:
+        """Run secondary COCO bus/truck pass and return detected MACHINERY boxes without mutating frame."""
         if not self.enable_machinery_proxy:
             return []
 
@@ -632,129 +826,115 @@ class VideoStreamer:
             device=self.device,
         )
 
-        amber_bgr = (0, 170, 255)
-        h, w = frame.shape[:2]
-        margin = int(self.machinery_proximity_px)
         machinery_boxes: list[dict] = []
-
         for result in results:
             if result.boxes is None:
                 continue
             for box in result.boxes:
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
                 conf = float(box.conf[0])
-
-                cv2.rectangle(frame, (x1, y1), (x2, y2), amber_bgr, 2)
-                # Draw outer proximity danger buffer so operators see the configured safety clearance.
-                bx1 = max(0, x1 - margin)
-                by1 = max(0, y1 - margin)
-                bx2 = min(w - 1, x2 + margin)
-                by2 = min(h - 1, y2 + margin)
-                cv2.rectangle(frame, (bx1, by1), (bx2, by2), (0, 120, 220), 1)
-
-                label = f"MACHINERY {conf:.0%}"
-                (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-                ly1 = max(0, y1 - th - baseline - 4)
-                cv2.rectangle(frame, (x1, ly1), (x1 + tw + 6, ly1 + th + baseline + 4), amber_bgr, -1)
-                cv2.putText(
-                    frame,
-                    label,
-                    (x1 + 3, ly1 + th + 1),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    (15, 20, 30),
-                    2,
-                    cv2.LINE_AA,
-                )
-
                 machinery_boxes.append({
                     "class": "MACHINERY",
                     "confidence": round(conf, 3),
                     "bbox": [x1, y1, x2, y2],
                 })
-
         return machinery_boxes
 
-    def _annotate_frame(self, frame, results) -> list[dict]:
-        detections = []
+    def _extract_detections(self, results) -> list[dict]:
+        """Extract raw filtered detections from YOLO results prior to overlay rendering."""
+        detections: list[dict] = []
         for result in results:
-            boxes = result.boxes
-            if boxes is None:
+            if result.boxes is None:
                 continue
-            for box in boxes:
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            for box in result.boxes:
                 conf = float(box.conf[0])
-                cls_id = int(box.cls[0])
                 if conf < self.confidence_threshold:
                     continue
-
-                cls_name = result.names[cls_id]
-                color = self._get_color(cls_id)
-
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-
-                label = f"{cls_name} {conf:.0%}"
-                (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-                cv2.rectangle(frame, (x1, y1 - th - baseline - 4), (x1 + tw + 4, y1), color, -1)
-                cv2.putText(
-                    frame,
-                    label,
-                    (x1 + 2, y1 - baseline - 2),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    (255, 255, 255),
-                    1,
-                    cv2.LINE_AA,
-                )
-
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                cls_id = int(box.cls[0])
                 detections.append({
-                    "class": cls_name,
+                    "class": result.names[cls_id],
                     "confidence": round(conf, 3),
                     "bbox": [x1, y1, x2, y2],
                 })
-
         return detections
+
+    def _render_scene_overlays(
+        self,
+        frame,
+        detections: list[dict],
+        machinery_boxes: list[dict],
+        violations: list[dict],
+    ) -> None:
+        """Render clean corner-bracket boxes and single non-overlapping dark status pills."""
+        h_frame, w_frame = frame.shape[:2]
+
+        # 1. Machinery boxes + safety clearance halo
+        margin = int(self.machinery_proximity_px)
+        for mach in machinery_boxes:
+            mx1, my1, mx2, my2 = mach["bbox"]
+            self._draw_corner_box(frame, mx1, my1, mx2, my2, BGR_WARN_AMBER, thickness=2)
+            bx1 = max(0, mx1 - margin)
+            by1 = max(0, my1 - margin)
+            bx2 = min(w_frame - 1, mx2 + margin)
+            by2 = min(h_frame - 1, my2 + margin)
+            cv2.rectangle(frame, (bx1, by1), (bx2, by2), (20, 110, 180), 1, cv2.LINE_AA)
+            self._draw_label_pill(
+                frame,
+                f"MACHINERY {mach['confidence']:.0%}",
+                mx1,
+                my1,
+                BGR_WARN_AMBER,
+                font_scale=0.50,
+            )
+
+        # 2. Core PPE (helmet, vest) and optional debug classes
+        for det in detections:
+            cls_name = det["class"]
+            if cls_name == "Person":
+                continue
+            if not self.show_debug_classes and cls_name not in CORE_VISIBLE_CLASSES:
+                continue
+
+            x1, y1, x2, y2 = det["bbox"]
+            if cls_name == "helmet":
+                accent = BGR_PPE_CYAN
+                tag = f"HELMET {det['confidence']:.0%}"
+            elif cls_name == "vest":
+                accent = BGR_PPE_BLUE
+                tag = f"VEST {det['confidence']:.0%}"
+            else:
+                accent = BGR_DEBUG_SLATE
+                tag = f"{cls_name.upper()} {det['confidence']:.0%}"
+
+            self._draw_corner_box(frame, x1, y1, x2, y2, accent, thickness=2)
+            self._draw_label_pill(frame, tag, x1, y1, accent, font_scale=0.46)
+
+        # 3. Workers (emerald compliant vs crimson violating) with a single top status tag
+        violations_by_person: dict[int, list[str]] = {}
+        for v in violations:
+            p_idx = v["person_index"]
+            v_list = violations_by_person.setdefault(p_idx, [])
+            if v["type"] not in v_list:
+                v_list.append(v["type"])
+
+        persons = [d for d in detections if d["class"] == "Person"]
+        for p_idx, person in enumerate(persons):
+            px1, py1, px2, py2 = person["bbox"]
+            v_types = violations_by_person.get(p_idx, [])
+            if v_types:
+                self._draw_corner_box(frame, px1, py1, px2, py2, BGR_DANGER_CRIMSON, thickness=3)
+                short_tags = [SHORT_VIOLATION_TAGS.get(vt, vt) for vt in v_types]
+                status_text = f"VIOLATION: {' | '.join(short_tags)}"
+                self._draw_label_pill(frame, status_text, px1, py1, BGR_DANGER_CRIMSON, font_scale=0.52)
+            else:
+                self._draw_corner_box(frame, px1, py1, px2, py2, BGR_SAFE_EMERALD, thickness=2)
+                status_text = f"WORKER {person['confidence']:.0%} | SAFE"
+                self._draw_label_pill(frame, status_text, px1, py1, BGR_SAFE_EMERALD, font_scale=0.50)
 
     def _encode_frame(self, frame, quality: int = JPEG_QUALITY) -> str:
         _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
         return base64.b64encode(buffer).decode("utf-8")
-
-    def _draw_violations(self, frame, violations: list[dict]):
-        """Overlay consolidated per-worker alert badges on non-compliant Person boxes."""
-        by_person: dict[int, tuple[list[int], list[str]]] = {}
-        for v in violations:
-            p_idx = v["person_index"]
-            if p_idx not in by_person:
-                by_person[p_idx] = (v["person_bbox"], [])
-            if v["type"] not in by_person[p_idx][1]:
-                by_person[p_idx][1].append(v["type"])
-
-        alert_bgr = (36, 36, 255)
-        for bbox, v_types in by_person.values():
-            x1, y1, x2, y2 = bbox
-            cv2.rectangle(frame, (x1, y1), (x2, y2), alert_bgr, 3)
-            # Mark the worker's bottom-center footpoint when a Red Zone breach is active.
-            if "RED_ZONE_BREACH" in v_types:
-                fx = int(round(0.5 * (x1 + x2)))
-                cv2.circle(frame, (fx, y2), 6, (0, 215, 255), -1, cv2.LINE_AA)
-                cv2.circle(frame, (fx, y2), 8, alert_bgr, 2, cv2.LINE_AA)
-
-            tag = f"ALERT: {', '.join(v_types)}"
-            (tw, th), baseline = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
-            # Clamp badge inside frame bottom so floor-level detections remain legible.
-            tag_y2 = min(frame.shape[0] - 2, y2 + th + baseline + 8)
-            tag_y1 = tag_y2 - th - baseline - 6
-            cv2.rectangle(frame, (x1, tag_y1), (x1 + tw + 8, tag_y2), alert_bgr, -1)
-            cv2.putText(
-                frame,
-                tag,
-                (x1 + 4, tag_y2 - baseline - 3),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.58,
-                (255, 255, 255),
-                2,
-                cv2.LINE_AA,
-            )
 
     def _process_violation_cooldowns(self, violations: list[dict], frame, camera_id: str = "cam-1") -> list[dict]:
         """Gate alerts behind per-type cooldowns, persist JPEG + SQLite audit records, and build WS payloads."""
@@ -790,9 +970,9 @@ class VideoStreamer:
                     worker_count=count,
                     snapshot_path=normalized_path,
                 )
-                counts = db.get_violation_counts()
-                self.total_violations_logged = counts["total"]
-                self.unacknowledged_violations = counts["unacknowledged"]
+                analytics = db.get_violation_analytics()
+                self.total_violations_logged = analytics["total"]
+                self.unacknowledged_violations = analytics["unacknowledged"]
 
                 print(f"[ALERT] #{db_id} {v_type} ({count} worker(s), conf={peak_conf:.2f}) -> {normalized_path}")
 
@@ -816,6 +996,7 @@ class VideoStreamer:
                     "iso_timestamp": now_dt.isoformat(timespec="milliseconds"),
                     "snapshot_path": normalized_path,
                     "snapshot_b64": snapshot_b64,
+                    "analytics": analytics,
                 })
 
         return triggered
@@ -940,17 +1121,18 @@ class VideoStreamer:
 
     async def _send_violations_history(self, websocket, limit: int = 50, filter_type: str = "ALL"):
         records = await asyncio.to_thread(db.get_violations, limit, filter_type)
-        counts = await asyncio.to_thread(db.get_violation_counts)
-        self.total_violations_logged = counts["total"]
-        self.unacknowledged_violations = counts["unacknowledged"]
+        analytics = await asyncio.to_thread(db.get_violation_analytics)
+        self.total_violations_logged = analytics["total"]
+        self.unacknowledged_violations = analytics["unacknowledged"]
         await self._send_to(
             websocket,
             {
                 "type": "violations_history",
                 "filter_type": (filter_type or "ALL").upper(),
                 "records": records,
-                "total_count": counts["total"],
-                "unacknowledged_count": counts["unacknowledged"],
+                "total_count": analytics["total"],
+                "unacknowledged_count": analytics["unacknowledged"],
+                "analytics": analytics,
             },
         )
 
@@ -1012,17 +1194,10 @@ class VideoStreamer:
                             },
                         )
                     elif cmd == "start_feed":
-                        if not self.streaming:
+                        if self.capture_task is not None and self.capture_task.done():
+                            self.capture_task = None
+                        if not self.streaming and self.capture_task is None:
                             self.capture_task = asyncio.create_task(self.capture_loop())
-                            await self._broadcast(
-                                json.dumps({
-                                    "type": "feed_status",
-                                    "streaming": True,
-                                    "is_recording": self.is_recording,
-                                    "recording_seconds": 0,
-                                    "message": "Video feed started",
-                                })
-                            )
                     elif cmd == "stop_feed":
                         if self.streaming or self.capture_task is not None:
                             await self.stop_async()
@@ -1041,14 +1216,15 @@ class VideoStreamer:
                         res = await self.switch_source(src_type, src_path)
                         if res["success"]:
                             await self._broadcast(json.dumps(res))
-                            await self._broadcast(
-                                json.dumps({
-                                    "type": "feed_status",
-                                    "streaming": res["streaming"],
-                                    "is_recording": self.is_recording,
-                                    "recording_seconds": self._current_recording_seconds(),
-                                })
-                            )
+                            if self.capture_task is None:
+                                await self._broadcast(
+                                    json.dumps({
+                                        "type": "feed_status",
+                                        "streaming": False,
+                                        "is_recording": self.is_recording,
+                                        "recording_seconds": self._current_recording_seconds(),
+                                    })
+                                )
                         else:
                             await self._send_to(websocket, res)
                     elif cmd == "get_demo_videos":
@@ -1091,16 +1267,17 @@ class VideoStreamer:
                         if raw_id is not None:
                             viol_id = int(raw_id)
                             updated = await asyncio.to_thread(db.acknowledge_violation, viol_id)
-                            counts = await asyncio.to_thread(db.get_violation_counts)
-                            self.total_violations_logged = counts["total"]
-                            self.unacknowledged_violations = counts["unacknowledged"]
+                            analytics = await asyncio.to_thread(db.get_violation_analytics)
+                            self.total_violations_logged = analytics["total"]
+                            self.unacknowledged_violations = analytics["unacknowledged"]
                             await self._broadcast(
                                 json.dumps({
                                     "type": "violation_acknowledged",
                                     "id": viol_id,
                                     "success": updated,
-                                    "total_count": counts["total"],
-                                    "unacknowledged_count": counts["unacknowledged"],
+                                    "total_count": analytics["total"],
+                                    "unacknowledged_count": analytics["unacknowledged"],
+                                    "analytics": analytics,
                                 })
                             )
                     elif cmd == "export_csv":
@@ -1141,23 +1318,64 @@ class VideoStreamer:
                 print("[INFO] Last client disconnected; suspending capture loop.")
                 await self.stop_async()
 
+    async def _broadcast_camera_outage(self, reason: str, message: str) -> None:
+        await self._broadcast(
+            json.dumps({
+                "type": "camera_offline",
+                "source_type": self.source_type,
+                "source_path": self.source_path,
+                "camera_index": self.camera_index,
+                "reason": reason,
+                "message": message,
+            })
+        )
+        await self._broadcast(
+            json.dumps({
+                "type": "feed_status",
+                "streaming": False,
+                "is_recording": False,
+                "recording_seconds": 0,
+                "camera_error": message,
+                "message": message,
+            })
+        )
+
     async def capture_loop(self):
-        self._init_model()
-        self._init_camera()
+        current_task = asyncio.current_task()
+        try:
+            self._init_model()
+            self._init_camera()
+        except Exception as exc:
+            err_msg = f"Capture initialization error: {exc}"
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
+            await self._broadcast_camera_outage("init_exception", err_msg)
+            if self.capture_task is current_task:
+                self.capture_task = None
+            return
 
         if self.cam is None or not self.cam.isOpened():
             err_msg = (
-                f"Failed to open video: {self.source_path}"
+                f"Failed to open video file: {self.source_path}"
                 if self.source_type == "video"
-                else "Failed to open webcam"
+                else f"Camera #{self.camera_index} offline or unavailable. Switch to Demo Video or retry."
             )
-            await self._broadcast(
-                json.dumps({"type": "feed_status", "streaming": False, "message": err_msg})
-            )
+            await self._broadcast_camera_outage("open_failed", err_msg)
+            if self.capture_task is current_task:
+                self.capture_task = None
             return
 
         self.streaming = True
         self.session_start = datetime.now()
+        await self._broadcast(
+            json.dumps({
+                "type": "feed_status",
+                "streaming": True,
+                "is_recording": self.is_recording,
+                "recording_seconds": self._current_recording_seconds(),
+                "camera_error": None,
+                "message": "Video feed started",
+            })
+        )
 
         min_interval = 1.0 / MAX_FPS
         fps_smooth = 0.0
@@ -1166,16 +1384,30 @@ class VideoStreamer:
         cam_label = Path(self.source_path).stem if self.source_type == "video" else "cam-1"
         print(f"[INFO] Stream active on {cam_label} (target {MAX_FPS} FPS)")
 
+        outage_reason = ""
+        outage_msg = ""
         try:
             while self.streaming:
                 t_start = time.perf_counter()
 
+                if self.cam is None or self.cam.failed or (
+                    not self.cam.is_file
+                    and self.cam.last_frame_ts > 0.0
+                    and (t_start - self.cam.last_frame_ts) > FRAME_DROP_TIMEOUT_SECONDS
+                ):
+                    outage_reason = "frame_drop"
+                    outage_msg = (
+                        f"Video stream interrupted ({self.source_path})."
+                        if self.source_type == "video"
+                        else f"Camera #{self.camera_index} signal lost. Switch to Demo Video or click Start Feed to retry."
+                    )
+                    print(f"[WARN] {outage_msg}", file=sys.stderr)
+                    break
+
                 ret, frame = self.cam.read()
                 if not ret or frame is None:
-                    await asyncio.sleep(0.002)
+                    await asyncio.sleep(0.005)
                     continue
-
-                self._draw_red_zone_overlay(frame)
 
                 results = self.model.predict(
                     source=frame,
@@ -1184,8 +1416,8 @@ class VideoStreamer:
                     verbose=False,
                     device=self.device,
                 )
-                detections = self._annotate_frame(frame, results)
-                machinery_boxes = self._detect_and_draw_machinery(frame)
+                detections = self._extract_detections(results)
+                machinery_boxes = self._detect_machinery(frame)
 
                 ppe_violations = evaluate_ppe_compliance(
                     detections,
@@ -1204,8 +1436,10 @@ class VideoStreamer:
                 )
                 frame_violations = ppe_violations + red_zone_violations
 
-                if frame_violations:
-                    self._draw_violations(frame, frame_violations)
+                # Apply Saudi PDPL face blur after inference/compliance and before overlay rendering.
+                self._apply_privacy_blur(frame, detections)
+                self._draw_red_zone_overlay(frame)
+                self._render_scene_overlays(frame, detections, machinery_boxes, frame_violations)
 
                 self.latest_annotated_frame = frame.copy()
                 triggered_violations = self._process_violation_cooldowns(
@@ -1273,6 +1507,10 @@ class VideoStreamer:
 
         except asyncio.CancelledError:
             print("[INFO] Capture loop cancelled.")
+        except Exception as exc:
+            outage_reason = "runtime_error"
+            outage_msg = f"Capture stream error: {exc}"
+            print(f"[ERROR] {outage_msg}", file=sys.stderr)
         finally:
             if self.is_recording:
                 self.stop_recording()
@@ -1281,7 +1519,11 @@ class VideoStreamer:
                 self.cam = None
             self.streaming = False
             self.latest_annotated_frame = None
+            if self.capture_task is current_task:
+                self.capture_task = None
             print("[INFO] Capture source released.")
+            if outage_msg:
+                await self._broadcast_camera_outage(outage_reason or "camera_offline", outage_msg)
 
     async def stop_async(self):
         self.streaming = False

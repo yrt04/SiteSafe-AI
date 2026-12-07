@@ -91,6 +91,14 @@ export default function Sidebar({
               MACH {settings.enable_machinery_proxy ? `${settings.machinery_proximity_px}PX` : 'OFF'}
             </span>
           </div>
+          <div className="telemetry-rules">
+            <span className={`rule-chip ${settings.privacy_blur ? 'pdpl' : 'disabled'}`}>
+              PDPL {settings.privacy_blur ? 'BLUR' : 'OFF'}
+            </span>
+            <span className={`rule-chip ${settings.show_debug_classes ? 'enabled' : 'disabled'}`}>
+              DBG {settings.show_debug_classes ? '11-CLS' : 'CORE'}
+            </span>
+          </div>
           {!connected && (
             <button type="button" className="btn-reconnect" onClick={onReconnect}>
               Reconnect Server
