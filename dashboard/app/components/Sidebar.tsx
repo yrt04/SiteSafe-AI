@@ -1,53 +1,101 @@
 'use client';
 
-import { useState } from 'react';
+import { ActiveView, DetectionSettings } from '../types';
 
-const NAV_ITEMS = [
-  { id: 'live-feeds', label: 'Live Feeds', icon: '📹' },
-  { id: 'alerts', label: 'Alerts & Events', icon: '🔔' },
-  { id: 'analytics', label: 'Analytics', icon: '📊' },
-  { id: 'site-map', label: 'Site Map', icon: '🗺️' },
-  { id: 'settings', label: 'Settings', icon: '⚙️' },
-] as const;
+interface SidebarProps {
+  activeView: ActiveView;
+  onSelectView: (view: ActiveView) => void;
+  connected: boolean;
+  wsLatencyMs: number | null;
+  unacknowledgedCount: number;
+  settings: DetectionSettings;
+  redZoneVertexCount: number;
+  onReconnect: () => void;
+}
 
-export default function Sidebar() {
-  const [activeItem, setActiveItem] = useState<string>('live-feeds');
+const NAV_ITEMS: ReadonlyArray<{ id: ActiveView; label: string; code: string }> = [
+  { id: 'monitor', label: 'Live Monitor', code: '01' },
+  { id: 'audit', label: 'Violation Audit Log', code: '02' },
+  { id: 'settings', label: 'Detection Rules', code: '03' },
+];
 
+export default function Sidebar({
+  activeView,
+  onSelectView,
+  connected,
+  wsLatencyMs,
+  unacknowledgedCount,
+  settings,
+  redZoneVertexCount,
+  onReconnect,
+}: SidebarProps) {
   return (
     <aside className="sidebar">
-      <div className="sidebar-header">
-        <div className="logo-container">
-          <span className="logo-icon">🛡️</span>
-          <span className="logo-text glow-effect">SiteSafe AI</span>
+      <div className="sidebar-brand">
+        <div className="brand-mark" aria-hidden="true">SS</div>
+        <div>
+          <div className="brand-title">SiteSafe AI</div>
+          <div className="brand-subtitle">PPE &amp; Hazard Command</div>
         </div>
       </div>
 
-      <nav className="sidebar-nav">
-        <ul>
-          {NAV_ITEMS.map((item) => (
-            <li key={item.id}>
-              <button
-                className={`sidebar-nav-item ${activeItem === item.id ? 'active' : ''}`}
-                onClick={() => setActiveItem(item.id)}
-              >
-                <span className="nav-icon">{item.icon}</span>
-                <span className="nav-label">{item.label}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
+      <div className="sidebar-section-label">OPERATIONS</div>
+      <nav className="sidebar-nav" aria-label="Primary views">
+        {NAV_ITEMS.map((item) => {
+          const isActive = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`nav-btn ${isActive ? 'active' : ''}`}
+              onClick={() => onSelectView(item.id)}
+            >
+              <span className="nav-code">{item.code}</span>
+              <span className="nav-label">{item.label}</span>
+              {item.id === 'audit' && unacknowledgedCount > 0 && (
+                <span className="nav-badge" title={`${unacknowledgedCount} unacknowledged violations`}>
+                  {unacknowledgedCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </nav>
 
       <div className="sidebar-footer">
-        <div className="system-status">
-          <span className="status-indicator online"></span>
-          <span className="status-text">All Systems Online</span>
-        </div>
-        <div className="user-profile">
-          <div className="user-avatar">👤</div>
-          <div className="user-info">
-            <span className="user-name">Admin</span>
+        <div className="telemetry-box">
+          <div className="telemetry-row">
+            <span className={`conn-dot ${connected ? 'online' : 'offline'}`} />
+            <span className="telemetry-status-label">
+              {connected ? 'ENGINE CONNECTED' : 'ENGINE OFFLINE'}
+            </span>
           </div>
+          <div className="telemetry-meta">
+            <span>WS: {connected && wsLatencyMs !== null ? `${wsLatencyMs} ms` : '--'}</span>
+            <span>CONF: {Math.round(settings.confidence_threshold * 100)}%</span>
+            <span>CD: {settings.cooldown_seconds}s</span>
+          </div>
+          <div className="telemetry-rules">
+            <span className={`rule-chip ${settings.require_helmet ? 'enabled' : 'disabled'}`}>
+              HELMET {settings.require_helmet ? 'ON' : 'OFF'}
+            </span>
+            <span className={`rule-chip ${settings.require_vest ? 'enabled' : 'disabled'}`}>
+              VEST {settings.require_vest ? 'ON' : 'OFF'}
+            </span>
+          </div>
+          <div className="telemetry-rules">
+            <span className={`rule-chip ${settings.enable_red_zone && redZoneVertexCount >= 3 ? 'hazard' : 'disabled'}`}>
+              ROI {settings.enable_red_zone ? (redZoneVertexCount >= 3 ? `${redZoneVertexCount}PT` : 'READY') : 'OFF'}
+            </span>
+            <span className={`rule-chip ${settings.enable_machinery_proxy ? 'enabled' : 'disabled'}`}>
+              MACH {settings.enable_machinery_proxy ? `${settings.machinery_proximity_px}PX` : 'OFF'}
+            </span>
+          </div>
+          {!connected && (
+            <button type="button" className="btn-reconnect" onClick={onReconnect}>
+              Reconnect Server
+            </button>
+          )}
         </div>
       </div>
     </aside>

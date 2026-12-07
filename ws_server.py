@@ -1,9 +1,10 @@
-"""WebSocket inference server for real-time PPE compliance monitoring."""
+"""WebSocket inference server for real-time PPE and Red Zone safety monitoring."""
 
 import argparse
 import asyncio
 import base64
 import json
+import math
 import sys
 import threading
 import time
@@ -11,10 +12,13 @@ from datetime import datetime
 from pathlib import Path
 
 import cv2
+import numpy as np
 import torch
 from ultralytics import YOLO
 import websockets
 from websockets.asyncio.server import serve
+
+import db
 
 DEFAULT_PORT = 8765
 DEFAULT_CAMERA = 0
@@ -23,6 +27,11 @@ DEFAULT_MODEL = (
     if Path("runs/detect/train/weights/best.pt").exists()
     else "yolo11n.pt"
 )
+COCO_PROXY_MODEL = "yolo11n.pt"
+COCO_MACHINERY_CLASSES = [5, 7]  # COCO bus (5) and truck (7) as heavy-machinery proxies
+MACHINERY_CONF_THRESHOLD = 0.35
+DEFAULT_MACHINERY_PROXIMITY_PX = 60
+
 CONFIDENCE_THRESHOLD = 0.35
 IOU_THRESHOLD = 0.70
 CONTAINMENT_THRESHOLD = 0.30
@@ -34,6 +43,7 @@ FRAME_HEIGHT = 720
 
 RECORDINGS_DIR = Path("recordings")
 SCREENSHOTS_DIR = Path("screenshots")
+DEMO_VIDEOS_DIR = Path("demo_videos")
 
 PALETTE = [
     (255, 56, 56), (56, 255, 56), (56, 56, 255), (255, 157, 56),
@@ -73,6 +83,15 @@ def centroid_in_box(ppe_box: list[float], container_box: list[float]) -> bool:
     return float(rx1) <= cx <= float(rx2) and float(ry1) <= cy <= float(ry2)
 
 
+def box_clearance_px(box_a: list[float], box_b: list[float]) -> float:
+    """Return Euclidean edge-to-edge clearance in pixels between two boxes (0.0 if overlapping)."""
+    ax1, ay1, ax2, ay2 = map(float, box_a)
+    bx1, by1, bx2, by2 = map(float, box_b)
+    dx = max(0.0, max(bx1 - ax2, ax1 - bx2))
+    dy = max(0.0, max(by1 - ay2, ay1 - by2))
+    return math.hypot(dx, dy)
+
+
 def matches_person_region(
     ppe_box: list[float],
     region_box: list[float],
@@ -87,7 +106,11 @@ def matches_person_region(
     return centroid_in_box(ppe_box, expanded_region_box)
 
 
-def evaluate_ppe_compliance(detections: list[dict]) -> list[dict]:
+def evaluate_ppe_compliance(
+    detections: list[dict],
+    require_helmet: bool = True,
+    require_vest: bool = True,
+) -> list[dict]:
     """Evaluate per-person helmet and vest compliance via anatomical ROI matching."""
     persons = [d for d in detections if d["class"] == "Person"]
     helmets = [d for d in detections if d["class"] == "helmet"]
@@ -119,51 +142,128 @@ def evaluate_ppe_compliance(detections: list[dict]) -> list[dict]:
             py1 + 0.80 * ph,
         ]
 
-        has_no_helmet = any(
-            matches_person_region(nh["bbox"], head_box, expanded_head_box)
-            for nh in no_helmets
-        )
-        has_helmet = any(
-            matches_person_region(h["bbox"], head_box, expanded_head_box)
-            for h in helmets
-        )
-        has_vest = any(
-            matches_person_region(v["bbox"], torso_box, expanded_torso_box)
-            for v in vests
-        )
+        if require_helmet:
+            has_no_helmet = any(
+                matches_person_region(nh["bbox"], head_box, expanded_head_box)
+                for nh in no_helmets
+            )
+            has_helmet = any(
+                matches_person_region(h["bbox"], head_box, expanded_head_box)
+                for h in helmets
+            )
+            if has_no_helmet or not has_helmet:
+                violations.append({
+                    "type": "NO_HELMET",
+                    "person_index": person_idx,
+                    "person_bbox": [px1, py1, px2, py2],
+                    "person_confidence": person["confidence"],
+                    "reason": "explicit_no_helmet" if has_no_helmet else "missing_helmet_in_head_region",
+                })
 
-        if has_no_helmet or not has_helmet:
+        if require_vest:
+            has_vest = any(
+                matches_person_region(v["bbox"], torso_box, expanded_torso_box)
+                for v in vests
+            )
+            if not has_vest:
+                violations.append({
+                    "type": "NO_VEST",
+                    "person_index": person_idx,
+                    "person_bbox": [px1, py1, px2, py2],
+                    "person_confidence": person["confidence"],
+                    "reason": "missing_vest_in_torso_region",
+                })
+
+    return violations
+
+
+def evaluate_red_zone_and_machinery(
+    detections: list[dict],
+    frame_width: int,
+    frame_height: int,
+    red_zone_polygon: list[list[float]],
+    enable_red_zone: bool = True,
+    machinery_boxes: list[dict] | None = None,
+    enable_machinery_proxy: bool = True,
+    machinery_proximity_px: int = DEFAULT_MACHINERY_PROXIMITY_PX,
+) -> list[dict]:
+    """Flag RED_ZONE_BREACH when a worker's footpoint enters the Red Zone ROI or nears heavy machinery."""
+    persons = [d for d in detections if d["class"] == "Person"]
+    if not persons:
+        return []
+
+    contour = None
+    if enable_red_zone and len(red_zone_polygon) >= 3:
+        pts = [
+            [float(nx) * frame_width, float(ny) * frame_height]
+            for nx, ny in red_zone_polygon
+        ]
+        contour = np.array(pts, dtype=np.float32)
+
+    active_machinery = machinery_boxes if (enable_machinery_proxy and machinery_boxes) else []
+    margin = max(0.0, float(machinery_proximity_px))
+
+    violations: list[dict] = []
+    for person_idx, person in enumerate(persons):
+        px1, py1, px2, py2 = person["bbox"]
+        foot_x = 0.5 * (float(px1) + float(px2))
+        foot_y = float(py2)
+
+        in_polygon = False
+        if contour is not None:
+            in_polygon = cv2.pointPolygonTest(contour, (foot_x, foot_y), False) >= 0.0
+
+        near_machinery = False
+        if active_machinery:
+            near_machinery = any(
+                box_clearance_px([px1, py1, px2, py2], m["bbox"]) <= margin
+                for m in active_machinery
+            )
+
+        if in_polygon or near_machinery:
+            if in_polygon and near_machinery:
+                reason = "polygon_and_machinery_proximity"
+            elif in_polygon:
+                reason = "red_zone_polygon_breach"
+            else:
+                reason = "machinery_proximity_breach"
+
             violations.append({
-                "type": "NO_HELMET",
+                "type": "RED_ZONE_BREACH",
                 "person_index": person_idx,
                 "person_bbox": [px1, py1, px2, py2],
                 "person_confidence": person["confidence"],
-                "reason": "explicit_no_helmet" if has_no_helmet else "missing_helmet_in_head_region",
-            })
-
-        if not has_vest:
-            violations.append({
-                "type": "NO_VEST",
-                "person_index": person_idx,
-                "person_bbox": [px1, py1, px2, py2],
-                "person_confidence": person["confidence"],
-                "reason": "missing_vest_in_torso_region",
+                "footpoint": [round(foot_x, 1), round(foot_y, 1)],
+                "reason": reason,
             })
 
     return violations
 
 
+def list_demo_videos(directory: Path = DEMO_VIDEOS_DIR) -> list[str]:
+    """Return relative POSIX paths of local video files inside demo_videos/."""
+    directory.mkdir(parents=True, exist_ok=True)
+    allowed_exts = {".mp4", ".avi", ".mov", ".mkv"}
+    videos = sorted(
+        p.as_posix()
+        for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() in allowed_exts
+    )
+    return videos
+
+
 class ThreadedCamera:
-    """Decouples OpenCV frame capture from the inference loop to avoid camera I/O stalls."""
+    """Decouples OpenCV webcam or looping video-file capture from the inference loop."""
 
     def __init__(
         self,
-        camera_index: int,
+        source: int | str,
         width: int = FRAME_WIDTH,
         height: int = FRAME_HEIGHT,
         fps: int = MAX_FPS,
     ):
-        self.camera_index = camera_index
+        self.source = source
+        self.is_file = isinstance(source, str)
         self.width = width
         self.height = height
         self.fps = fps
@@ -173,18 +273,28 @@ class ThreadedCamera:
         self.lock = threading.Lock()
         self.frame = None
         self.ret = False
+        self.file_interval = 1.0 / max(1, fps)
 
     def start(self) -> bool:
-        self.cap = cv2.VideoCapture(self.camera_index)
+        if self.is_file and not Path(str(self.source)).is_file():
+            return False
+
+        self.cap = cv2.VideoCapture(self.source)
         if not self.cap.isOpened():
             return False
 
-        # Force MJPG + single-frame driver buffer so read() never serves stale queued frames.
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FPS, self.fps)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if self.is_file:
+            native_fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if not (5.0 <= native_fps <= 60.0):
+                native_fps = float(self.fps)
+            self.file_interval = 1.0 / native_fps
+        else:
+            # Force MJPG + single-frame driver buffer so read() never serves stale queued frames.
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            self.cap.set(cv2.CAP_PROP_FPS, self.fps)
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         self.running = True
         self.thread = threading.Thread(target=self._worker, daemon=True)
@@ -194,20 +304,43 @@ class ThreadedCamera:
             if self.frame is not None:
                 break
             time.sleep(0.02)
-        return True
+        return self.frame is not None or self.cap.isOpened()
 
     def isOpened(self) -> bool:
         return self.cap is not None and self.cap.isOpened() and self.running
 
     def _worker(self):
+        next_tick = time.perf_counter()
         while self.running and self.cap and self.cap.isOpened():
             ret, frame = self.cap.read()
-            if ret:
+            if not ret or frame is None:
+                if self.is_file:
+                    # Loop local demo video seamlessly when reaching EOF.
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = self.cap.read()
+                    if not ret or frame is None:
+                        self.cap.release()
+                        self.cap = cv2.VideoCapture(self.source)
+                        ret, frame = self.cap.read()
+                    next_tick = time.perf_counter()
+                else:
+                    time.sleep(0.002)
+                    continue
+
+            if ret and frame is not None:
+                if self.is_file and (frame.shape[1], frame.shape[0]) != (self.width, self.height):
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
                 with self.lock:
                     self.frame = frame
-                    self.ret = ret
-            else:
-                time.sleep(0.002)
+                    self.ret = True
+
+            if self.is_file:
+                next_tick += self.file_interval
+                sleep_dur = next_tick - time.perf_counter()
+                if sleep_dur > 0:
+                    time.sleep(sleep_dur)
+                else:
+                    next_tick = time.perf_counter()
 
     def read(self):
         with self.lock:
@@ -216,6 +349,11 @@ class ThreadedCamera:
             return self.ret, self.frame.copy()
 
     def get(self, prop_id):
+        if self.is_file:
+            if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
+                return float(self.width)
+            if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
+                return float(self.height)
         if self.cap:
             return self.cap.get(prop_id)
         return 0
@@ -231,19 +369,33 @@ class ThreadedCamera:
 
 
 class VideoStreamer:
-    """Coordinates camera lifecycle, YOLO inference, violation cooldowns, and WebSocket fan-out."""
+    """Coordinates video capture, PPE + Red Zone + Machinery inference, SQLite auditing, and WebSockets."""
 
     def __init__(self, camera_index: int, model_name: str):
         self.camera_index = camera_index
         self.model_name = model_name
         self.clients: set[websockets.ServerConnection] = set()
 
+        self.source_type: str = "webcam"
+        self.source_path: str = ""
+
         self.capture_task = None
         self.streaming = False
         self.fps = 0.0
         self.model = None
+        self.machinery_model = None
         self.cam = None
         self.device = "cpu"
+
+        # Runtime-configurable detection, Red Zone, and machinery parameters
+        self.confidence_threshold: float = CONFIDENCE_THRESHOLD
+        self.cooldown_seconds: float = ALERT_COOLDOWN_SECONDS
+        self.require_helmet: bool = True
+        self.require_vest: bool = True
+        self.enable_red_zone: bool = True
+        self.red_zone_polygon: list[list[float]] = []
+        self.enable_machinery_proxy: bool = True
+        self.machinery_proximity_px: int = DEFAULT_MACHINERY_PROXIMITY_PX
 
         self.is_recording = False
         self.video_writer = None
@@ -256,10 +408,124 @@ class VideoStreamer:
         self.session_start = datetime.now()
         self.last_alert_time: dict[str, float] = {}
 
-    def _init_model(self):
-        if self.model is not None:
-            return
+        db.init_db()
+        counts = db.get_violation_counts()
+        self.total_violations_logged: int = counts["total"]
+        self.unacknowledged_violations: int = counts["unacknowledged"]
 
+    def get_settings(self) -> dict:
+        return {
+            "confidence_threshold": round(self.confidence_threshold, 2),
+            "cooldown_seconds": round(self.cooldown_seconds, 1),
+            "require_helmet": self.require_helmet,
+            "require_vest": self.require_vest,
+            "enable_red_zone": self.enable_red_zone,
+            "enable_machinery_proxy": self.enable_machinery_proxy,
+            "machinery_proximity_px": int(self.machinery_proximity_px),
+        }
+
+    def update_settings(self, payload: dict) -> dict:
+        if "confidence_threshold" in payload:
+            val = float(payload["confidence_threshold"])
+            self.confidence_threshold = max(0.15, min(0.85, val))
+        if "cooldown_seconds" in payload:
+            val = float(payload["cooldown_seconds"])
+            self.cooldown_seconds = max(3.0, min(60.0, val))
+        if "require_helmet" in payload:
+            self.require_helmet = bool(payload["require_helmet"])
+        if "require_vest" in payload:
+            self.require_vest = bool(payload["require_vest"])
+        if "enable_red_zone" in payload:
+            self.enable_red_zone = bool(payload["enable_red_zone"])
+        if "enable_machinery_proxy" in payload:
+            self.enable_machinery_proxy = bool(payload["enable_machinery_proxy"])
+        if "machinery_proximity_px" in payload:
+            val_px = int(round(float(payload["machinery_proximity_px"])))
+            self.machinery_proximity_px = max(20, min(150, val_px))
+
+        current = self.get_settings()
+        print(
+            f"[CFG] Updated rules: conf={current['confidence_threshold']:.2f}, "
+            f"cooldown={current['cooldown_seconds']:.1f}s, "
+            f"helmet={current['require_helmet']}, vest={current['require_vest']}, "
+            f"red_zone={current['enable_red_zone']}, machinery={current['enable_machinery_proxy']} "
+            f"({current['machinery_proximity_px']}px)"
+        )
+        return current
+
+    def set_red_zone(self, raw_points: list) -> list[list[float]]:
+        sanitized: list[list[float]] = []
+        if isinstance(raw_points, list):
+            for pt in raw_points:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    nx = max(0.0, min(1.0, float(pt[0])))
+                    ny = max(0.0, min(1.0, float(pt[1])))
+                    sanitized.append([round(nx, 4), round(ny, 4)])
+
+        self.red_zone_polygon = sanitized if len(sanitized) >= 3 else []
+        print(f"[ROI] Red zone polygon updated ({len(self.red_zone_polygon)} vertices)")
+        return self.red_zone_polygon
+
+    def get_source_state(self) -> dict:
+        return {
+            "source_type": self.source_type,
+            "source_path": self.source_path,
+            "available_videos": list_demo_videos(),
+            "streaming": self.streaming,
+        }
+
+    async def switch_source(self, source_type: str, path: str = "") -> dict:
+        norm_type = (source_type or "webcam").lower()
+        if norm_type not in ("webcam", "video"):
+            return {
+                "type": "source_status",
+                "success": False,
+                **self.get_source_state(),
+                "message": f"Unsupported source_type: {source_type}",
+            }
+
+        clean_path = (path or "").strip().replace("\\", "/")
+        if norm_type == "video":
+            if not clean_path or not Path(clean_path).is_file():
+                return {
+                    "type": "source_status",
+                    "success": False,
+                    **self.get_source_state(),
+                    "message": f"Video file not found: {clean_path or '(empty path)'}",
+                }
+
+        was_streaming = self.streaming
+        if self.capture_task is not None:
+            self.streaming = False
+            self.capture_task.cancel()
+            try:
+                await self.capture_task
+            except asyncio.CancelledError:
+                pass
+            self.capture_task = None
+
+        if self.cam is not None:
+            self.cam.release()
+            self.cam = None
+
+        self.source_type = norm_type
+        self.source_path = clean_path if norm_type == "video" else ""
+        label = f"video '{self.source_path}'" if norm_type == "video" else f"webcam #{self.camera_index}"
+        print(f"[SRC] Switched video source to {label}")
+
+        if was_streaming or norm_type == "video":
+            self.capture_task = asyncio.create_task(self.capture_loop())
+            await asyncio.sleep(0.05)
+
+        return {
+            "type": "source_status",
+            "success": True,
+            **self.get_source_state(),
+            "streaming": self.capture_task is not None,
+            "message": f"Active source: {self.source_path if norm_type == 'video' else 'Live Webcam'}",
+        }
+
+    def _init_model(self):
         if torch.cuda.is_available():
             self.device = "cuda"
             device_label = torch.cuda.get_device_name(0)
@@ -267,34 +533,146 @@ class VideoStreamer:
             self.device = "cpu"
             device_label = "CPU"
 
-        print(f"[INFO] Compute device: {device_label}")
-        print(f"[INFO] Loading weights: {self.model_name}")
-        self.model = YOLO(self.model_name)
-        self.model.to(self.device)
-        print(f"[INFO] Model ready ({len(self.model.names)} classes)")
+        if self.model is None:
+            print(f"[INFO] Compute device: {device_label}")
+            print(f"[INFO] Loading PPE weights: {self.model_name}")
+            self.model = YOLO(self.model_name)
+            self.model.to(self.device)
+            print(f"[INFO] PPE model ready ({len(self.model.names)} classes)")
 
-        # Pre-warm CUDA kernels with a dummy 640x640 tensor to avoid a latency spike on frame 1.
-        dummy = torch.zeros((1, 3, 640, 640), device=self.device)
-        try:
-            self.model(dummy, verbose=False)
-        except Exception:
-            pass
+            # Pre-warm CUDA kernels with a dummy 640x640 tensor to avoid a latency spike on frame 1.
+            dummy = torch.zeros((1, 3, 640, 640), device=self.device)
+            try:
+                self.model(dummy, verbose=False)
+            except Exception:
+                pass
+
+        if self.enable_machinery_proxy and self.machinery_model is None and Path(COCO_PROXY_MODEL).is_file():
+            print(f"[INFO] Loading COCO machinery proxy weights: {COCO_PROXY_MODEL}")
+            self.machinery_model = YOLO(COCO_PROXY_MODEL)
+            self.machinery_model.to(self.device)
+            dummy = torch.zeros((1, 3, 640, 640), device=self.device)
+            try:
+                self.machinery_model(dummy, verbose=False)
+            except Exception:
+                pass
 
     def _init_camera(self):
         if self.cam is not None and self.cam.isOpened():
             return
 
-        self.cam = ThreadedCamera(self.camera_index, FRAME_WIDTH, FRAME_HEIGHT, MAX_FPS)
+        target: int | str = self.source_path if self.source_type == "video" else self.camera_index
+        self.cam = ThreadedCamera(target, FRAME_WIDTH, FRAME_HEIGHT, MAX_FPS)
         if not self.cam.start():
-            print("[ERROR] Failed to open webcam.", file=sys.stderr)
+            print(f"[ERROR] Failed to open capture source: {target}", file=sys.stderr)
+            self.cam = None
             return
 
         w = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        print(f"[INFO] Camera initialized ({w}x{h} @ {MAX_FPS} FPS)")
+        print(f"[INFO] Capture source initialized ({target}, {w}x{h})")
 
     def _get_color(self, class_id: int) -> tuple:
         return PALETTE[class_id % len(PALETTE)]
+
+    def _draw_red_zone_overlay(self, frame):
+        """Render translucent red hazard polygon on the frame when active."""
+        if not self.enable_red_zone or len(self.red_zone_polygon) < 3:
+            return
+
+        h, w = frame.shape[:2]
+        pts = np.array(
+            [[int(round(nx * w)), int(round(ny * h))] for nx, ny in self.red_zone_polygon],
+            dtype=np.int32,
+        )
+        overlay = frame.copy()
+        hazard_bgr = (36, 36, 235)
+        cv2.fillPoly(overlay, [pts], hazard_bgr)
+        cv2.addWeighted(overlay, 0.22, frame, 0.78, 0, frame)
+        cv2.polylines(frame, [pts], isClosed=True, color=(48, 48, 255), thickness=2, lineType=cv2.LINE_AA)
+
+        for vx, vy in pts:
+            cv2.circle(frame, (int(vx), int(vy)), 4, (80, 200, 255), -1, cv2.LINE_AA)
+
+        anchor_idx = int(np.argmin(pts[:, 1]))
+        lx = max(6, min(w - 190, int(pts[anchor_idx, 0])))
+        ly = max(22, int(pts[anchor_idx, 1]) - 8)
+        tag = "RED ZONE"
+        (tw, th), baseline = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
+        cv2.rectangle(frame, (lx, ly - th - baseline - 4), (lx + tw + 8, ly), (36, 36, 235), -1)
+        cv2.putText(
+            frame,
+            tag,
+            (lx + 4, ly - baseline - 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+    def _detect_and_draw_machinery(self, frame) -> list[dict]:
+        """Run secondary COCO bus/truck pass and draw amber MACHINERY boxes + proximity buffer."""
+        if not self.enable_machinery_proxy:
+            return []
+
+        if self.machinery_model is None:
+            if not Path(COCO_PROXY_MODEL).is_file():
+                return []
+            self.machinery_model = YOLO(COCO_PROXY_MODEL)
+            self.machinery_model.to(self.device)
+
+        results = self.machinery_model.predict(
+            source=frame,
+            classes=COCO_MACHINERY_CLASSES,
+            conf=MACHINERY_CONF_THRESHOLD,
+            iou=IOU_THRESHOLD,
+            verbose=False,
+            device=self.device,
+        )
+
+        amber_bgr = (0, 170, 255)
+        h, w = frame.shape[:2]
+        margin = int(self.machinery_proximity_px)
+        machinery_boxes: list[dict] = []
+
+        for result in results:
+            if result.boxes is None:
+                continue
+            for box in result.boxes:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                conf = float(box.conf[0])
+
+                cv2.rectangle(frame, (x1, y1), (x2, y2), amber_bgr, 2)
+                # Draw outer proximity danger buffer so operators see the configured safety clearance.
+                bx1 = max(0, x1 - margin)
+                by1 = max(0, y1 - margin)
+                bx2 = min(w - 1, x2 + margin)
+                by2 = min(h - 1, y2 + margin)
+                cv2.rectangle(frame, (bx1, by1), (bx2, by2), (0, 120, 220), 1)
+
+                label = f"MACHINERY {conf:.0%}"
+                (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                ly1 = max(0, y1 - th - baseline - 4)
+                cv2.rectangle(frame, (x1, ly1), (x1 + tw + 6, ly1 + th + baseline + 4), amber_bgr, -1)
+                cv2.putText(
+                    frame,
+                    label,
+                    (x1 + 3, ly1 + th + 1),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (15, 20, 30),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+                machinery_boxes.append({
+                    "class": "MACHINERY",
+                    "confidence": round(conf, 3),
+                    "bbox": [x1, y1, x2, y2],
+                })
+
+        return machinery_boxes
 
     def _annotate_frame(self, frame, results) -> list[dict]:
         detections = []
@@ -306,7 +684,7 @@ class VideoStreamer:
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
                 conf = float(box.conf[0])
                 cls_id = int(box.cls[0])
-                if conf < CONFIDENCE_THRESHOLD:
+                if conf < self.confidence_threshold:
                     continue
 
                 cls_name = result.names[cls_id]
@@ -336,8 +714,8 @@ class VideoStreamer:
 
         return detections
 
-    def _encode_frame(self, frame) -> str:
-        _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+    def _encode_frame(self, frame, quality: int = JPEG_QUALITY) -> str:
+        _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
         return base64.b64encode(buffer).decode("utf-8")
 
     def _draw_violations(self, frame, violations: list[dict]):
@@ -347,12 +725,19 @@ class VideoStreamer:
             p_idx = v["person_index"]
             if p_idx not in by_person:
                 by_person[p_idx] = (v["person_bbox"], [])
-            by_person[p_idx][1].append(v["type"])
+            if v["type"] not in by_person[p_idx][1]:
+                by_person[p_idx][1].append(v["type"])
 
         alert_bgr = (36, 36, 255)
         for bbox, v_types in by_person.values():
             x1, y1, x2, y2 = bbox
             cv2.rectangle(frame, (x1, y1), (x2, y2), alert_bgr, 3)
+            # Mark the worker's bottom-center footpoint when a Red Zone breach is active.
+            if "RED_ZONE_BREACH" in v_types:
+                fx = int(round(0.5 * (x1 + x2)))
+                cv2.circle(frame, (fx, y2), 6, (0, 215, 255), -1, cv2.LINE_AA)
+                cv2.circle(frame, (fx, y2), 8, alert_bgr, 2, cv2.LINE_AA)
+
             tag = f"ALERT: {', '.join(v_types)}"
             (tw, th), baseline = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
             # Clamp badge inside frame bottom so floor-level detections remain legible.
@@ -370,43 +755,66 @@ class VideoStreamer:
                 cv2.LINE_AA,
             )
 
-    def _process_violation_cooldowns(self, violations: list[dict], frame) -> list[dict]:
-        """Gate alerts and evidence snapshots behind a per-violation cooldown window."""
+    def _process_violation_cooldowns(self, violations: list[dict], frame, camera_id: str = "cam-1") -> list[dict]:
+        """Gate alerts behind per-type cooldowns, persist JPEG + SQLite audit records, and build WS payloads."""
         if not violations:
             return []
 
         now_epoch = time.time()
         now_dt = datetime.now()
-        grouped_counts: dict[str, int] = {}
+        grouped: dict[str, list[dict]] = {}
         for v in violations:
-            v_type = v["type"]
-            grouped_counts[v_type] = grouped_counts.get(v_type, 0) + 1
+            grouped.setdefault(v["type"], []).append(v)
 
         triggered: list[dict] = []
-        for v_type, count in grouped_counts.items():
-            # Enforce 10s cooldown per violation type to mitigate dashboard alert fatigue and disk I/O spam.
-            if now_epoch - self.last_alert_time.get(v_type, 0.0) >= ALERT_COOLDOWN_SECONDS:
+        for v_type, items in grouped.items():
+            if now_epoch - self.last_alert_time.get(v_type, 0.0) >= self.cooldown_seconds:
                 self.last_alert_time[v_type] = now_epoch
+                count = len(items)
+                peak_conf = round(max(float(item.get("person_confidence", 0.0)) for item in items), 3)
 
                 SCREENSHOTS_DIR.mkdir(exist_ok=True)
                 ts_file = now_dt.strftime("%Y%m%d_%H%M%S_%f")
                 filename = f"violation_{v_type}_{ts_file}.jpg"
                 snapshot_path = SCREENSHOTS_DIR / filename
                 cv2.imwrite(str(snapshot_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                print(f"[ALERT] {v_type} ({count} worker(s)) -> {snapshot_path}")
+                normalized_path = str(snapshot_path).replace("\\", "/")
 
-                base_label = VIOLATION_LABELS.get(v_type, f"PPE Violation: {v_type}")
+                iso_ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+                db_id = db.insert_violation(
+                    timestamp=iso_ts,
+                    camera_id=camera_id,
+                    violation_type=v_type,
+                    confidence=peak_conf,
+                    worker_count=count,
+                    snapshot_path=normalized_path,
+                )
+                counts = db.get_violation_counts()
+                self.total_violations_logged = counts["total"]
+                self.unacknowledged_violations = counts["unacknowledged"]
+
+                print(f"[ALERT] #{db_id} {v_type} ({count} worker(s), conf={peak_conf:.2f}) -> {normalized_path}")
+
+                snapshot_b64 = self._encode_frame(frame, quality=82)
+                base_label = VIOLATION_LABELS.get(v_type, f"Safety Violation: {v_type}")
                 msg = f"{base_label} ({count} workers)" if count > 1 else base_label
                 triggered.append({
                     "type": "violation_alert",
-                    "id": f"viol-{v_type}-{int(now_epoch * 1000)}",
+                    "id": f"viol-{db_id}",
+                    "db_id": db_id,
+                    "camera_id": camera_id,
                     "violation_type": v_type,
+                    "confidence": peak_conf,
+                    "worker_count": count,
+                    "count": count,
+                    "acknowledged": 0,
                     "severity": "high",
                     "message": msg,
-                    "count": count,
                     "timestamp": now_dt.strftime("%I:%M:%S %p"),
+                    "audit_timestamp": iso_ts,
                     "iso_timestamp": now_dt.isoformat(timespec="milliseconds"),
-                    "snapshot_path": str(snapshot_path).replace("\\", "/"),
+                    "snapshot_path": normalized_path,
+                    "snapshot_b64": snapshot_b64,
                 })
 
         return triggered
@@ -447,7 +855,8 @@ class VideoStreamer:
             "type": "recording_status",
             "recording": True,
             "filename": self.recording_filename,
-            "message": "Recording started",
+            "recording_seconds": 0,
+            "message": f"Recording started ({self.recording_filename})",
         }
 
     def stop_recording(self) -> dict:
@@ -469,6 +878,7 @@ class VideoStreamer:
             if self.recording_start_time
             else 0
         )
+        self.recording_start_time = None
         print(f"[REC] Stopped {self.recording_filename} ({self.frames_recorded} frames, {duration:.1f}s)")
 
         return {
@@ -477,7 +887,8 @@ class VideoStreamer:
             "filename": self.recording_filename,
             "frames": self.frames_recorded,
             "duration": round(duration, 1),
-            "message": "Recording saved",
+            "recording_seconds": 0,
+            "message": f"Saved {self.recording_filename} ({round(duration, 1)}s)",
         }
 
     def take_snapshot(self) -> dict:
@@ -503,6 +914,11 @@ class VideoStreamer:
             "message": f"Saved {filename}",
         }
 
+    def _current_recording_seconds(self) -> int:
+        if not self.is_recording or not self.recording_start_time:
+            return 0
+        return max(0, int((datetime.now() - self.recording_start_time).total_seconds()))
+
     async def _broadcast(self, message: str):
         if not self.clients:
             return
@@ -521,12 +937,63 @@ class VideoStreamer:
         except websockets.exceptions.ConnectionClosed:
             pass
 
+    async def _send_violations_history(self, websocket, limit: int = 50, filter_type: str = "ALL"):
+        records = await asyncio.to_thread(db.get_violations, limit, filter_type)
+        counts = await asyncio.to_thread(db.get_violation_counts)
+        self.total_violations_logged = counts["total"]
+        self.unacknowledged_violations = counts["unacknowledged"]
+        await self._send_to(
+            websocket,
+            {
+                "type": "violations_history",
+                "filter_type": (filter_type or "ALL").upper(),
+                "records": records,
+                "total_count": counts["total"],
+                "unacknowledged_count": counts["unacknowledged"],
+            },
+        )
+
     async def handle_client(self, websocket: websockets.ServerConnection):
         self.clients.add(websocket)
         remote = websocket.remote_address
         print(f"[CONN] Client connected: {remote} ({len(self.clients)} active)")
 
-        await self._send_to(websocket, {"type": "feed_status", "streaming": self.streaming})
+        await self._send_to(
+            websocket,
+            {
+                "type": "feed_status",
+                "streaming": self.streaming,
+                "is_recording": self.is_recording,
+                "recording_seconds": self._current_recording_seconds(),
+            },
+        )
+        await self._send_to(
+            websocket,
+            {
+                "type": "settings_updated",
+                "settings": self.get_settings(),
+                "initial": True,
+            },
+        )
+        await self._send_to(
+            websocket,
+            {
+                "type": "red_zone_updated",
+                "points": self.red_zone_polygon,
+                "enable_red_zone": self.enable_red_zone,
+                "initial": True,
+            },
+        )
+        await self._send_to(
+            websocket,
+            {
+                "type": "source_status",
+                "success": True,
+                **self.get_source_state(),
+                "initial": True,
+            },
+        )
+        await self._send_violations_history(websocket, limit=50, filter_type="ALL")
 
         try:
             async for message in websocket:
@@ -535,27 +1002,132 @@ class VideoStreamer:
                     cmd = data.get("type", "")
 
                     if cmd == "ping":
-                        await self._send_to(websocket, {"type": "pong"})
+                        await self._send_to(
+                            websocket,
+                            {
+                                "type": "pong",
+                                "client_ts": data.get("client_ts"),
+                                "server_ts": round(time.time() * 1000, 1),
+                            },
+                        )
                     elif cmd == "start_feed":
                         if not self.streaming:
                             self.capture_task = asyncio.create_task(self.capture_loop())
                             await self._broadcast(
-                                json.dumps({"type": "feed_status", "streaming": True, "message": "Feed started"})
+                                json.dumps({
+                                    "type": "feed_status",
+                                    "streaming": True,
+                                    "is_recording": self.is_recording,
+                                    "recording_seconds": 0,
+                                    "message": "Video feed started",
+                                })
                             )
                     elif cmd == "stop_feed":
-                        if self.streaming:
-                            self.stop()
+                        if self.streaming or self.capture_task is not None:
+                            await self.stop_async()
                             await self._broadcast(
-                                json.dumps({"type": "feed_status", "streaming": False, "message": "Feed stopped"})
+                                json.dumps({
+                                    "type": "feed_status",
+                                    "streaming": False,
+                                    "is_recording": False,
+                                    "recording_seconds": 0,
+                                    "message": "Video feed stopped",
+                                })
                             )
+                    elif cmd == "set_source":
+                        src_type = str(data.get("source_type", "webcam"))
+                        src_path = str(data.get("path", ""))
+                        res = await self.switch_source(src_type, src_path)
+                        if res["success"]:
+                            await self._broadcast(json.dumps(res))
+                            await self._broadcast(
+                                json.dumps({
+                                    "type": "feed_status",
+                                    "streaming": res["streaming"],
+                                    "is_recording": self.is_recording,
+                                    "recording_seconds": self._current_recording_seconds(),
+                                })
+                            )
+                        else:
+                            await self._send_to(websocket, res)
+                    elif cmd == "get_demo_videos":
+                        await self._send_to(
+                            websocket,
+                            {
+                                "type": "source_status",
+                                "success": True,
+                                **self.get_source_state(),
+                            },
+                        )
+                    elif cmd == "set_red_zone":
+                        pts = self.set_red_zone(data.get("points", []))
+                        msg_txt = (
+                            f"Red Zone active ({len(pts)} vertices)"
+                            if pts
+                            else "Red Zone cleared"
+                        )
+                        await self._broadcast(
+                            json.dumps({
+                                "type": "red_zone_updated",
+                                "points": pts,
+                                "enable_red_zone": self.enable_red_zone,
+                                "initial": False,
+                                "message": msg_txt,
+                            })
+                        )
                     elif cmd == "start_recording":
                         await self._broadcast(json.dumps(self.start_recording()))
                     elif cmd == "stop_recording":
                         await self._broadcast(json.dumps(self.stop_recording()))
                     elif cmd == "snapshot":
                         await self._send_to(websocket, self.take_snapshot())
+                    elif cmd == "get_violations":
+                        limit = int(data.get("limit", 50))
+                        filter_type = str(data.get("filter_type", "ALL"))
+                        await self._send_violations_history(websocket, limit=limit, filter_type=filter_type)
+                    elif cmd == "acknowledge_violation":
+                        raw_id = data.get("id")
+                        if raw_id is not None:
+                            viol_id = int(raw_id)
+                            updated = await asyncio.to_thread(db.acknowledge_violation, viol_id)
+                            counts = await asyncio.to_thread(db.get_violation_counts)
+                            self.total_violations_logged = counts["total"]
+                            self.unacknowledged_violations = counts["unacknowledged"]
+                            await self._broadcast(
+                                json.dumps({
+                                    "type": "violation_acknowledged",
+                                    "id": viol_id,
+                                    "success": updated,
+                                    "total_count": counts["total"],
+                                    "unacknowledged_count": counts["unacknowledged"],
+                                })
+                            )
+                    elif cmd == "export_csv":
+                        export_res = await asyncio.to_thread(db.export_violations_csv)
+                        print(f"[CSV] Exported {export_res['row_count']} rows -> {export_res['filepath']}")
+                        await self._send_to(
+                            websocket,
+                            {
+                                "type": "csv_exported",
+                                "success": True,
+                                "filename": export_res["filename"],
+                                "filepath": export_res["filepath"],
+                                "row_count": export_res["row_count"],
+                                "csv_content": export_res["csv_content"],
+                            },
+                        )
+                    elif cmd == "update_settings":
+                        updated_cfg = self.update_settings(data)
+                        await self._broadcast(
+                            json.dumps({
+                                "type": "settings_updated",
+                                "settings": updated_cfg,
+                                "initial": False,
+                                "message": "Detection rules applied",
+                            })
+                        )
 
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError, TypeError):
                     pass
         except websockets.exceptions.ConnectionClosed:
             pass
@@ -563,18 +1135,23 @@ class VideoStreamer:
             self.clients.discard(websocket)
             print(f"[DISC] Client disconnected: {remote} ({len(self.clients)} active)")
 
-            # Release the hardware camera lock once the last subscriber disconnects.
-            if not self.clients and self.streaming:
+            # Release the capture handle once the last subscriber disconnects.
+            if not self.clients and (self.streaming or self.capture_task is not None):
                 print("[INFO] Last client disconnected; suspending capture loop.")
-                self.stop()
+                await self.stop_async()
 
     async def capture_loop(self):
         self._init_model()
         self._init_camera()
 
         if self.cam is None or not self.cam.isOpened():
+            err_msg = (
+                f"Failed to open video: {self.source_path}"
+                if self.source_type == "video"
+                else "Failed to open webcam"
+            )
             await self._broadcast(
-                json.dumps({"type": "feed_status", "streaming": False, "message": "Failed to open camera"})
+                json.dumps({"type": "feed_status", "streaming": False, "message": err_msg})
             )
             return
 
@@ -585,7 +1162,8 @@ class VideoStreamer:
         fps_smooth = 0.0
         next_frame_time = time.perf_counter()
 
-        print(f"[INFO] Stream active (target {MAX_FPS} FPS)")
+        cam_label = Path(self.source_path).stem if self.source_type == "video" else "cam-1"
+        print(f"[INFO] Stream active on {cam_label} (target {MAX_FPS} FPS)")
 
         try:
             while self.streaming:
@@ -598,26 +1176,45 @@ class VideoStreamer:
 
                 results = self.model.predict(
                     source=frame,
-                    conf=CONFIDENCE_THRESHOLD,
+                    conf=self.confidence_threshold,
                     iou=IOU_THRESHOLD,
                     verbose=False,
                     device=self.device,
                 )
                 detections = self._annotate_frame(frame, results)
-                frame_violations = evaluate_ppe_compliance(detections)
+                machinery_boxes = []
+
+                ppe_violations = evaluate_ppe_compliance(
+                    detections,
+                    require_helmet=self.require_helmet,
+                    require_vest=self.require_vest,
+                )
+                frame_violations = ppe_violations
+
                 if frame_violations:
                     self._draw_violations(frame, frame_violations)
 
                 self.latest_annotated_frame = frame.copy()
                 triggered_violations = self._process_violation_cooldowns(
-                    frame_violations, self.latest_annotated_frame
+                    frame_violations,
+                    self.latest_annotated_frame,
+                    camera_id=cam_label,
                 )
 
                 if self.is_recording and self.video_writer:
                     self.video_writer.write(frame)
                     self.frames_recorded += 1
 
-                self.total_detections += len(detections)
+                self.total_detections += len(detections) + len(machinery_boxes)
+
+                worker_count = sum(1 for d in detections if d["class"] == "Person")
+                violating_workers = len({v["person_index"] for v in frame_violations})
+                compliant_workers = max(0, worker_count - violating_workers)
+                compliance_rate = (
+                    round((compliant_workers / worker_count) * 100.0, 1)
+                    if worker_count > 0
+                    else 100.0
+                )
 
                 for alert_event in triggered_violations:
                     await self._broadcast(json.dumps(alert_event))
@@ -626,15 +1223,25 @@ class VideoStreamer:
                 await self._broadcast(json.dumps({
                     "type": "frame",
                     "camera_id": "cam-1",
+                    "source_type": self.source_type,
+                    "source_path": self.source_path,
                     "data": frame_b64,
                     "timestamp": datetime.now().isoformat(timespec="milliseconds"),
                     "detections": detections,
+                    "machinery_count": len(machinery_boxes),
                     "violations": triggered_violations,
                     "active_violation_count": len(frame_violations),
+                    "worker_count": worker_count,
+                    "compliant_worker_count": compliant_workers,
+                    "violating_worker_count": violating_workers,
+                    "compliance_rate": compliance_rate,
+                    "total_violations_logged": self.total_violations_logged,
+                    "unacknowledged_violations": self.unacknowledged_violations,
                     "fps": round(fps_smooth, 1),
                     "detection_count": len(detections),
                     "total_detections": self.total_detections,
                     "is_recording": self.is_recording,
+                    "recording_seconds": self._current_recording_seconds(),
                     "uptime_seconds": round((datetime.now() - self.session_start).total_seconds()),
                 }))
 
@@ -661,7 +1268,21 @@ class VideoStreamer:
                 self.cam = None
             self.streaming = False
             self.latest_annotated_frame = None
-            print("[INFO] Camera released.")
+            print("[INFO] Capture source released.")
+
+    async def stop_async(self):
+        self.streaming = False
+        if self.capture_task is not None:
+            task = self.capture_task
+            self.capture_task = None
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        if self.cam is not None:
+            self.cam.release()
+            self.cam = None
 
     def stop(self):
         self.streaming = False
@@ -671,6 +1292,8 @@ class VideoStreamer:
 
 
 async def main(port: int, camera: int, model: str):
+    db.init_db()
+    DEMO_VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
     streamer = VideoStreamer(camera_index=camera, model_name=model)
 
     async with serve(
@@ -679,8 +1302,9 @@ async def main(port: int, camera: int, model: str):
         port,
         ping_interval=20,
         ping_timeout=20,
-        max_size=10 * 1024 * 1024,
+        max_size=15 * 1024 * 1024,
     ):
+        print(f"[INFO] SQLite audit database ready ({db.DB_PATH})")
         print(f"[INFO] WebSocket server listening on ws://0.0.0.0:{port}")
         print(f"[INFO] Local endpoint: ws://localhost:{port} (Ctrl+C to exit)\n")
 

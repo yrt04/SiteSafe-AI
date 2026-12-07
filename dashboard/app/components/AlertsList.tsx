@@ -1,51 +1,120 @@
-export interface Alert {
-  id: string;
-  message: string;
-  location: string;
-  severity: 'high' | 'medium' | 'low' | 'info';
-  timestamp: string;
-}
+'use client';
+
+import { ViolationRecord } from '../types';
 
 interface AlertsListProps {
-  alerts: Alert[];
+  violations: ViolationRecord[];
+  onInspect: (record: ViolationRecord) => void;
+  onAcknowledge: (id: number) => void;
+  onOpenAuditLog: () => void;
 }
 
-const SEVERITY_ICONS: Record<Alert['severity'], string> = {
-  high: '🔴',
-  medium: '🟠',
-  low: '🟢',
-  info: '🔵',
-};
+function formatViolationLabel(type: string): string {
+  if (type === 'NO_HELMET') return 'Missing Safety Helmet';
+  if (type === 'NO_VEST') return 'Missing High-Vis Vest';
+  return type;
+}
 
-export default function AlertsList({ alerts }: AlertsListProps) {
+function getBadgeVariant(type: string): string {
+  if (type === 'NO_HELMET') return 'helmet';
+  if (type === 'NO_VEST') return 'vest';
+  return 'helmet';
+}
+
+export default function AlertsList({
+  violations,
+  onInspect,
+  onAcknowledge,
+  onOpenAuditLog,
+}: AlertsListProps) {
   return (
-    <div className="alerts-panel slide-in">
-      <div className="alerts-header">
-        <h2>Recent Alerts</h2>
-        <a href="#" className="view-all-link">View All</a>
+    <section className="alerts-panel">
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">Recent Violation Alerts</h2>
+          <p className="panel-subtitle">Click an alert to inspect evidence</p>
+        </div>
+        <button type="button" className="btn-link-action" onClick={onOpenAuditLog}>
+          Audit Log ({violations.length}) &rarr;
+        </button>
       </div>
-      <div className="alerts-list">
-        {alerts.length === 0 && (
-          <div className="alert-item severity-info">
-            <div className="alert-content">
-              <div className="alert-message" style={{ color: 'var(--text-muted)' }}>No recent alerts.</div>
-            </div>
+
+      <div className="alerts-scroll">
+        {violations.length === 0 ? (
+          <div className="empty-state">
+            <div className="empty-title">No Violations Logged</div>
+            <p className="empty-desc">
+              Triggered PPE and Red Zone violations appear here automatically with saved JPEG snapshots.
+            </p>
           </div>
-        )}
-        {alerts.map((alert) => (
-          <div key={alert.id} className={`alert-item severity-${alert.severity}`}>
-            <div className="alert-icon">{SEVERITY_ICONS[alert.severity] ?? '⚪'}</div>
-            <div className="alert-content">
-              <div className="alert-message">{alert.message}</div>
-              <div className="alert-meta">
-                <span className="alert-location">{alert.location}</span>
-                <span className="separator">•</span>
-                <span className="alert-time">{alert.timestamp}</span>
+        ) : (
+          violations.slice(0, 12).map((item) => {
+            const thumbSrc = item.thumbnail_b64 || item.snapshot_b64;
+            const isAck = item.acknowledged === 1;
+            return (
+              <div
+                key={item.id}
+                className={`alert-card ${isAck ? 'acknowledged' : 'unacknowledged'}`}
+              >
+                <button
+                  type="button"
+                  className="alert-card-main"
+                  onClick={() => onInspect(item)}
+                  title="Open saved JPEG snapshot preview"
+                >
+                  {thumbSrc ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={`data:image/jpeg;base64,${thumbSrc}`}
+                      alt={`Violation #${item.id}`}
+                      className="alert-thumb"
+                    />
+                  ) : (
+                    <div className="alert-thumb placeholder">NO IMG</div>
+                  )}
+                  <div className="alert-body">
+                    <div className="alert-top-line">
+                      <span className={`vtype-badge ${getBadgeVariant(item.violation_type)}`}>
+                        {item.violation_type}
+                      </span>
+                      <span className="alert-id-tag">#{item.id}</span>
+                    </div>
+                    <div className="alert-headline">{formatViolationLabel(item.violation_type)}</div>
+                    <div className="alert-meta-line">
+                      <span>{item.timestamp}</span>
+                      <span>&middot;</span>
+                      <span>{item.worker_count} worker{item.worker_count > 1 ? 's' : ''}</span>
+                      <span>&middot;</span>
+                      <span>{Math.round(item.confidence * 100)}% conf</span>
+                    </div>
+                  </div>
+                </button>
+
+                <div className="alert-card-footer">
+                  <button
+                    type="button"
+                    className="btn-xs-ghost"
+                    onClick={() => onInspect(item)}
+                  >
+                    View Snapshot
+                  </button>
+                  {isAck ? (
+                    <span className="ack-status-tag">ACKNOWLEDGED</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-xs-ack"
+                      onClick={() => onAcknowledge(item.id)}
+                    >
+                      Acknowledge
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          </div>
-        ))}
+            );
+          })
+        )}
       </div>
-    </div>
+    </section>
   );
 }

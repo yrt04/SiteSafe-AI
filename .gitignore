@@ -11,6 +11,9 @@ dashboard/dist/
 datasets/
 screenshots/*.jpg
 recordings/*.avi
+exports/*.csv
+sitesafe_audit.db
+sitesafe_audit.db-*
 
 runs/*
 !runs/detect/
